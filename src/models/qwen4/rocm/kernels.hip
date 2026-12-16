@@ -259,9 +259,9 @@ static bool q4_gfx1100_enabled(const char* option) {
     return !env || std::atoi(env) != 0;
 }
 
-// Keep the single-query selector scoped to the validated wave32 target.
+// Keep the decode kernels scoped to the validated wave32 target.
 // The WMMA prefill allowlist includes other RDNA3 and RDNA4 devices.
-static bool q4_decode_radix_enabled() {
+static bool q4_host_is_gfx1100() {
     static const bool gfx1100 = [] {
         int dev = 0;
         hipDeviceProp_t prop{};
@@ -269,8 +269,12 @@ static bool q4_decode_radix_enabled() {
                prop.warpSize == 32 && strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
                (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
     }();
+    return gfx1100;
+}
+
+static bool q4_decode_radix_enabled() {
     const char* setting = std::getenv("WARPGRID_Q4_QSA_DECODE_RADIX");
-    return gfx1100 && (!setting || std::atoi(setting) != 0);
+    return q4_host_is_gfx1100() && (!setting || std::atoi(setting) != 0);
 }
 
 static bool q4_rocm_force_scalar_moe() {
@@ -5178,6 +5182,9 @@ __global__ void qwen4_moe_nvfp4_down_kernel(
     }
 }
 
+#include "moe_decode_gfx1100.hiph"
+
+template<bool Packed>
 __global__ void qwen4_moe_shared_gate_up_kernel(
     const __hip_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -5190,6 +5197,14 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
     __hip_bfloat16* __restrict__ sh_act_buf,
     __hip_bfloat16* __restrict__ sh_glogit_buf,
     int T, int D, int inter, int sh_inter, int K, int e_start, int e_count) {
+    if constexpr (Packed) {
+        T = 1;
+        D = gfx1100_moe::hidden;
+        inter = sh_inter = gfx1100_moe::intermediate;
+        K = gfx1100_moe::top_k;
+        e_start = 0;
+    }
+    constexpr int rows_per_wave = Packed ? 1 : 2;
     int wid = threadIdx.x / warpSize;
     int lane = threadIdx.x & (warpSize - 1);
     int nwarps = blockDim.x / warpSize;
@@ -5210,10 +5225,10 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
             gl = q4_warp_sum(gl);
             if (lane == 0) sh_glogit_buf[t] = __float2bfloat16(gl);
         }
-        int row0 = (blockIdx.y * nwarps + wid) * 2;
+        int row0 = (blockIdx.y * nwarps + wid) * rows_per_wave;
         if (row0 >= sh_inter) return;
         int row1 = row0 + 1;
-        bool has1 = (row1 < sh_inter);
+        bool has1 = !Packed && (row1 < sh_inter);
         const uint4* wg0 = reinterpret_cast<const uint4*>(sh_w_gate + (size_t)row0 * D);
         const uint4* wu0 = reinterpret_cast<const uint4*>(sh_w_up + (size_t)row0 * D);
         const uint4* wg1 = has1 ? reinterpret_cast<const uint4*>(sh_w_gate + (size_t)row1 * D) : nullptr;
@@ -5239,14 +5254,14 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
         return;
     }
 
-    // Routed NVFP4 expert branch: 2 rows per wave
+    // One row per wave limits register pressure in the packed path.
     int t = tk / K;
     int e = topk_ids[tk] - e_start;
     if (e < 0 || e >= e_count) return;
-    int row0 = (blockIdx.y * nwarps + wid) * 2;
+    int row0 = (blockIdx.y * nwarps + wid) * rows_per_wave;
     if (row0 >= inter) return;
     int row1 = row0 + 1;
-    bool has1 = (row1 < inter);
+    bool has1 = !Packed && (row1 < inter);
 
     float lut = q4_init_e2m1_lut();
     const uint4* x4_g = reinterpret_cast<const uint4*>(x + (size_t)t * D);
@@ -5280,16 +5295,16 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
             su1_pk = reinterpret_cast<const uint16_t*>(w_up_sc + e_sc1)[p];
         }
 
-        ag0 += q4_dot16_e2m1_scaled(lut, bg0.x, bg0.y, q4_fp8_e4m3_to_f32(sg0_pk & 0xFFu), xv0, xv1)
-             + q4_dot16_e2m1_scaled(lut, bg0.z, bg0.w, q4_fp8_e4m3_to_f32(sg0_pk >> 8), xv2, xv3);
-        au0 += q4_dot16_e2m1_scaled(lut, bu0.x, bu0.y, q4_fp8_e4m3_to_f32(su0_pk & 0xFFu), xv0, xv1)
-             + q4_dot16_e2m1_scaled(lut, bu0.z, bu0.w, q4_fp8_e4m3_to_f32(su0_pk >> 8), xv2, xv3);
+        ag0 += q4_moe_dot16<Packed>(lut, bg0.x, bg0.y, q4_fp8_e4m3_to_f32(sg0_pk & 0xFFu), xv0, xv1)
+             + q4_moe_dot16<Packed>(lut, bg0.z, bg0.w, q4_fp8_e4m3_to_f32(sg0_pk >> 8), xv2, xv3);
+        au0 += q4_moe_dot16<Packed>(lut, bu0.x, bu0.y, q4_fp8_e4m3_to_f32(su0_pk & 0xFFu), xv0, xv1)
+             + q4_moe_dot16<Packed>(lut, bu0.z, bu0.w, q4_fp8_e4m3_to_f32(su0_pk >> 8), xv2, xv3);
 
         if (has1) {
-            ag1 += q4_dot16_e2m1_scaled(lut, bg1.x, bg1.y, q4_fp8_e4m3_to_f32(sg1_pk & 0xFFu), xv0, xv1)
-                 + q4_dot16_e2m1_scaled(lut, bg1.z, bg1.w, q4_fp8_e4m3_to_f32(sg1_pk >> 8), xv2, xv3);
-            au1 += q4_dot16_e2m1_scaled(lut, bu1.x, bu1.y, q4_fp8_e4m3_to_f32(su1_pk & 0xFFu), xv0, xv1)
-                 + q4_dot16_e2m1_scaled(lut, bu1.z, bu1.w, q4_fp8_e4m3_to_f32(su1_pk >> 8), xv2, xv3);
+            ag1 += q4_moe_dot16<Packed>(lut, bg1.x, bg1.y, q4_fp8_e4m3_to_f32(sg1_pk & 0xFFu), xv0, xv1)
+                 + q4_moe_dot16<Packed>(lut, bg1.z, bg1.w, q4_fp8_e4m3_to_f32(sg1_pk >> 8), xv2, xv3);
+            au1 += q4_moe_dot16<Packed>(lut, bu1.x, bu1.y, q4_fp8_e4m3_to_f32(su1_pk & 0xFFu), xv0, xv1)
+                 + q4_moe_dot16<Packed>(lut, bu1.z, bu1.w, q4_fp8_e4m3_to_f32(su1_pk >> 8), xv2, xv3);
         }
     }
     ag0 = q4_warp_sum(ag0) * g_gs;
@@ -5302,6 +5317,7 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
     }
 }
 
+template<bool Packed>
 __global__ void qwen4_moe_shared_down_hc_inject_kernel(
     const __hip_bfloat16* __restrict__ act_buf,
     const int32_t* __restrict__ topk_ids,
@@ -5314,7 +5330,14 @@ __global__ void qwen4_moe_shared_down_hc_inject_kernel(
     __hip_bfloat16* __restrict__ hyper_inout,
     const __hip_bfloat16* __restrict__ hc_inj_logits,
     int hc_count, int D, int inter, int sh_inter, int K, int e_start, int e_count) {
-    int t = blockIdx.x;
+    if constexpr (Packed) {
+        hc_count = gfx1100_moe::hc_count;
+        D = gfx1100_moe::hidden;
+        inter = sh_inter = gfx1100_moe::intermediate;
+        K = gfx1100_moe::top_k;
+        e_start = 0;
+    }
+    int t = Packed ? 0 : blockIdx.x;
     int wid = threadIdx.x / warpSize;
     int lane = threadIdx.x & (warpSize - 1);
     int nwarps = blockDim.x / warpSize;
@@ -5350,8 +5373,8 @@ __global__ void qwen4_moe_shared_down_hc_inject_kernel(
             uint4 av1 = a4[p * 4 + 1];
             uint4 av2 = a4[p * 4 + 2];
             uint4 av3 = a4[p * 4 + 3];
-            local_acc += q4_dot16_e2m1_scaled(lut, bd4.x, bd4.y, q4_fp8_e4m3_to_f32(sd_pk & 0xFFu), av0, av1);
-            local_acc += q4_dot16_e2m1_scaled(lut, bd4.z, bd4.w, q4_fp8_e4m3_to_f32(sd_pk >> 8), av2, av3);
+            local_acc += q4_moe_dot16<Packed>(lut, bd4.x, bd4.y, q4_fp8_e4m3_to_f32(sd_pk & 0xFFu), av0, av1);
+            local_acc += q4_moe_dot16<Packed>(lut, bd4.z, bd4.w, q4_fp8_e4m3_to_f32(sd_pk >> 8), av2, av3);
         }
         acc = fmaf(local_acc, gs_rw, acc);
     }
@@ -5400,18 +5423,27 @@ void launch_qwen4_moe_shared_nvfp4(
     if (T <= 0) return;
     int ws = q4_host_warp_size();
     int nwarps = 256 / ws;
-    int rows_per_blk = nwarps * 2;
-    int max_inter = (inter > sh_inter) ? inter : sh_inter;
-    hipLaunchKernelGGL(qwen4_moe_shared_gate_up_kernel,
-                       dim3(T * (K + 1), (max_inter + rows_per_blk - 1) / rows_per_blk), dim3(256), 0, stream,
-                       x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
-                       sh_w_gate, sh_w_up, sh_w_glogit, act_buf, sh_act_buf, sh_glogit_buf,
-                       T, D, inter, sh_inter, K, e_start, e_count);
-    hipLaunchKernelGGL(qwen4_moe_shared_down_hc_inject_kernel,
-                       dim3(T, (D + nwarps - 1) / nwarps), dim3(256), 0, stream,
-                       act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
-                       sh_act_buf, sh_w_down, sh_glogit_buf, out_or_null,
-                       hyper_inout, hc_inj_logits, hc_count, D, inter, sh_inter, K, e_start, e_count);
+    const auto launch = [&]<bool Packed>() {
+        int rows_per_blk = nwarps * (Packed ? 1 : 2);
+        int max_inter = (inter > sh_inter) ? inter : sh_inter;
+        hipLaunchKernelGGL((qwen4_moe_shared_gate_up_kernel<Packed>),
+                           dim3(T * (K + 1), (max_inter + rows_per_blk - 1) / rows_per_blk), dim3(256), 0, stream,
+                           x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
+                           sh_w_gate, sh_w_up, sh_w_glogit, act_buf, sh_act_buf, sh_glogit_buf,
+                           T, D, inter, sh_inter, K, e_start, e_count);
+        hipLaunchKernelGGL((qwen4_moe_shared_down_hc_inject_kernel<Packed>),
+                           dim3(T, (D + nwarps - 1) / nwarps), dim3(256), 0, stream,
+                           act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
+                           sh_act_buf, sh_w_down, sh_glogit_buf, out_or_null,
+                           hyper_inout, hc_inj_logits, hc_count, D, inter, sh_inter, K, e_start, e_count);
+    };
+    if (T == 1 && D == gfx1100_moe::hidden && inter == gfx1100_moe::intermediate &&
+        sh_inter == inter && K == gfx1100_moe::top_k && hc_count == gfx1100_moe::hc_count &&
+        e_start == 0 && q4_host_is_gfx1100()) {
+        const char* setting = std::getenv("WARPGRID_Q4_MOE_DECODE_PACKED");
+        if (!setting || std::atoi(setting) != 0) return launch.template operator()<true>();
+    }
+    launch.template operator()<false>();
 }
 
 void launch_qwen4_moe_nvfp4(

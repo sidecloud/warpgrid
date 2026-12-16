@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
         m.expert_gather = false;
         m.kv_gather = false;
         setenv("WARPGRID_Q4_QSA_DECODE_RADIX", "0", 1);
+        setenv("WARPGRID_Q4_MOE_DECODE_PACKED", "0", 1);
         const auto ref = decode(m, end, next, "copies");
         auto check = [&](const char* name, bool kv, bool experts, bool radix) {
             m.kv_gather = kv;
@@ -130,8 +131,10 @@ int main(int argc, char** argv) {
             !check("radix", false, false, true) ||
             !check("gathers_radix", true, true, true)) return 1;
         m.d_mapped_route = mapped_route;
+        if (!check("mapped_router", true, true, true)) return 1;
+        setenv("WARPGRID_Q4_MOE_DECODE_PACKED", "1", 1);
         if (!check("combined", true, true, true)) return 1;
-        std::printf("PASS prompt=%d 5 x %d greedy tokens and %zu bit-exact logits per path\n",
+        std::printf("PASS prompt=%d 6 x %d greedy tokens and %zu bit-exact logits per path\n",
                     end, steps, ref.logits.size());
         start = end;
     }

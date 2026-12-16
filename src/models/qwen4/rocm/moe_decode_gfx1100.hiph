@@ -1,0 +1,40 @@
+// Included inside namespace ink by kernels.hip. These are the dimensions
+// of the single-token Qwen4-35B-A3B path measured on gfx1100.
+namespace gfx1100_moe {
+constexpr int hidden = 2048;
+constexpr int intermediate = 512;
+constexpr int top_k = 8;
+constexpr int hc_count = 4;
+
+__device__ __forceinline__ float dot8(float acc, uint32_t w, uint4 x) {
+    // The eight E2M1 magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6.
+    // Their FP32 encodings have two zero low bytes. Look up the other
+    // two bytes for four nibbles at once and insert each sign separately.
+    const uint32_t even = w & 0x07070707u, odd = (w >> 4) & 0x07070707u;
+    const uint32_t lo_even = gfx11::perm(0xc0804000u, 0xc0800000u, even);
+    const uint32_t lo_odd  = gfx11::perm(0xc0804000u, 0xc0800000u, odd);
+    const uint32_t hi_even = gfx11::perm(0x40404040u, 0x3f3f3f00u, even) ^ ((w << 4) & 0x80808080u);
+    const uint32_t hi_odd  = gfx11::perm(0x40404040u, 0x3f3f3f00u, odd) ^ (w & 0x80808080u);
+
+    const uint32_t pairs[] = {x.x, x.y, x.z, x.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // V_PERM selector 0x0c emits zero. Preserve the scalar FMA order.
+        const uint32_t select = 0x04000c0cu + 0x01010000u * i;
+        const float2 v = q4_bf16x2_u32_to_f32x2(pairs[i]);
+        acc = fmaf(v.x, __uint_as_float(gfx11::perm(hi_even, lo_even, select)), acc);
+        acc = fmaf(v.y, __uint_as_float(gfx11::perm(hi_odd, lo_odd, select)), acc);
+    }
+    return acc;
+}
+} // namespace gfx1100_moe
+
+template<bool Packed>
+__device__ __forceinline__ float q4_moe_dot16(
+    float lut, uint32_t w0, uint32_t w1, float scale, uint4 x0, uint4 x1) {
+    if constexpr (Packed) {
+        const float first = gfx1100_moe::dot8(0.0f, w0, x0);
+        return gfx1100_moe::dot8(first, w1, x1) * scale;
+    }
+    return q4_dot16_e2m1_scaled(lut, w0, w1, scale, x0, x1);
+}

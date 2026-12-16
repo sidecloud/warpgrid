@@ -5089,6 +5089,50 @@ static void test_gfx1100_moe_prefill() {
     });
 }
 
+static void test_gfx1100_moe_decode() {
+    // Non-contiguous slots, all FP4 nibbles and all E4M3 scale codes.
+    constexpr int D = 2048, I = 512, K = 8, E = 11, HC = 4;
+    using B = __hip_bfloat16;
+    PrefillBuffers b;
+    std::mt19937 rng(317);
+    auto bf = [&](int n) {
+        std::vector<B> v(n);
+        for (auto& x : v) x = h_f2bf((int(rng() % 257) - 128) / 1024.f);
+        return b.upload(v);
+    };
+    auto bytes = [&](int n) {
+        std::vector<uint8_t> v(n);
+        for (auto& x : v) x = uint8_t(rng());
+        return b.upload(v);
+    };
+    auto* x = bf(D);
+    auto* ids = b.upload(std::vector<int32_t>{10, 2, 8, 0, 3, 6, 9, 5});
+    auto* weights = b.upload(std::vector<float>{.21f, .19f, .16f, .15f, .12f, .08f, .06f, .03f});
+    auto* gs = b.upload(std::vector<float>(E, 0.001f));
+    auto *wg = bytes(E*I*D/2), *wu = bytes(E*I*D/2), *wd = bytes(E*I*D/2);
+    auto *sg = bytes(E*I*D/16), *su = bytes(E*I*D/16), *sd = bytes(E*I*D/16);
+    auto *shg = bf(I*D), *shu = bf(I*D), *shd = bf(I*D), *gl = bf(D);
+    auto *act = b.alloc<B>(K*I), *sh_act = b.alloc<B>(I), *logit = b.alloc<B>(1);
+    auto *out = b.alloc<B>(D), *hyper = b.alloc<B>(HC*D), *base = bf(HC*D), *inj = bf(HC);
+    check_prefill_variants("WARPGRID_Q4_MOE_DECODE_PACKED", "gfx1100_nvfp4_moe_decode_exact", [&](int fill) {
+        CHECK_HIP(hipMemset(act, fill, K*I*sizeof(B)));
+        CHECK_HIP(hipMemset(sh_act, fill, I*sizeof(B)));
+        CHECK_HIP(hipMemset(logit, fill, sizeof(B)));
+        CHECK_HIP(hipMemset(out, fill, D*sizeof(B)));
+        CHECK_HIP(hipMemcpy(hyper, base, HC*D*sizeof(B), hipMemcpyDeviceToDevice));
+        ink::launch_qwen4_moe_shared_nvfp4(x, ids, weights, wg, sg, gs, wu, su, gs, wd, sd, gs,
+            shg, shu, shd, gl, act, sh_act, logit, out, hyper, inj, HC, 1, D, I, I, K, nullptr, 0, E);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<uint16_t> result;
+        for (auto [buf, size] : {std::pair{act, K*I}, {sh_act, I}, {logit, 1}, {out, D}, {hyper, HC*D}}) {
+            const auto bits = b.read(reinterpret_cast<uint16_t*>(buf), size);
+            for (auto v : bits) if ((v & 0x7f80) == 0x7f80) return std::vector<uint16_t>{};
+            result.insert(result.end(), bits.begin(), bits.end());
+        }
+        return result;
+    });
+}
+
 static void test_gfx1100_decode_experts() {
     constexpr size_t weights = 256 * 16, scales = 9 * 16, span = weights + scales;
     constexpr size_t stride = 3 * span + 16;
@@ -5278,6 +5322,7 @@ int main() {
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
         test_gfx1100_moe_prefill();
+        test_gfx1100_moe_decode();
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
         test_gfx1100_decode_kv();

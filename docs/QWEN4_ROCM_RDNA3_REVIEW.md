@@ -1,7 +1,7 @@
 # Qwen4 ROCm review guide for gfx1100
 
 The integration branch `feat/qwen4-rocm-rdna3-streaming` exercises all seven
-topics together with a single-token routing optimization. Review each
+topics together with two single-token MoE optimizations. Review each
 topic against the base in the table. The starting point is
 [upstream main at e5caade](https://github.com/cglab-public/warpgrid/commit/e5caade3751d327df92fbba7d669e3ad65f3114f).
 
@@ -49,6 +49,24 @@ Multi-token batches, DFlash2 and speculative verification keep the copy
 path. Set `WARPGRID_Q4_MAPPED_ROUTER=0` before loading to force copies.
 The Cold-MoE startup line reports whether the mapping is available.
 
+## Packed NVFP4 decode on the integration branch
+
+For one token, the fused MoE kernels on gfx1100 use `V_PERM` to expand
+eight E2M1 weights per 32-bit word. The two byte tables reconstruct the
+FP32 values in registers. Each wave computes one gate/up row. The dot
+product keeps the original FMA order and applies the E4M3 scale after
+each group of 16 weights. Shared expert weights remain BF16.
+
+This path is enabled for hidden size 2,048, routed and shared intermediate
+size 512, top-8 routing, four hyper-connection streams and expert indices
+starting at zero. Other shapes and architectures use the existing kernels.
+Set `WARPGRID_Q4_MOE_DECODE_PACKED=0` before starting the server to force
+the original kernels. This switch is independent of the mapped router.
+
+The GPU test `gfx1100_nvfp4_moe_decode_exact` compares both paths on
+non-contiguous pool slots. It checks routed and shared activations, the
+shared gate logit, the combined output and all four updated streams.
+
 ## Integration checks
 
 Run in a ROCm environment with a single visible gfx1100 device, a mounted
@@ -76,10 +94,11 @@ The decode test restores a common prefix at 8K and 64K. It compares
 128 greedy token IDs and all vocabulary logits at the first eight steps
 and the final step. The test checks KV gather, expert gather and radix
 selection individually against `copies`. Compare `gathers_radix` with
-`combined` to isolate the mapped router with all three enabled. Leave
-`WARPGRID_Q4_MAPPED_ROUTER` unset for this test so it can exercise both
-paths. Use `--long` for additional 256K and 512K prefixes. The control
-uses the same weights, table precision and host allocation.
+`mapped_router` to isolate mapped routing. Compare `mapped_router` with
+`combined` to isolate packed NVFP4 decode. Leave `WARPGRID_Q4_MAPPED_ROUTER`
+unset so the test can exercise both paths. Use `--long` for additional
+256K and 512K prefixes. The control uses the same weights, table
+precision and host allocation.
 The replay warms the expert LRU but does not reset its eviction counters.
 These timings are diagnostic. They are sensitive to cache history.
 
