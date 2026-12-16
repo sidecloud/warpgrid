@@ -5089,7 +5089,7 @@ static void test_gfx1100_moe_prefill() {
     });
 }
 
-static void test_gfx1100_moe_decode() {
+static void test_gfx1100_moe_decode(int T, const char* name) {
     // Non-contiguous slots, all FP4 nibbles and all E4M3 scale codes.
     constexpr int D = 2048, I = 512, K = 8, E = 11, HC = 4;
     using B = __hip_bfloat16;
@@ -5105,27 +5105,33 @@ static void test_gfx1100_moe_decode() {
         for (auto& x : v) x = uint8_t(rng());
         return b.upload(v);
     };
-    auto* x = bf(D);
-    auto* ids = b.upload(std::vector<int32_t>{10, 2, 8, 0, 3, 6, 9, 5});
-    auto* weights = b.upload(std::vector<float>{.21f, .19f, .16f, .15f, .12f, .08f, .06f, .03f});
+    auto* x = bf(T * D);
+    std::vector<int32_t> routes;
+    std::vector<float> probs;
+    for (int t = 0; t < T; ++t) {
+        for (int e : {10, 2, 8, 0, 3, 6, 9, 5}) routes.push_back((e + t) % E);
+        probs.insert(probs.end(), {.21f, .19f, .16f, .15f, .12f, .08f, .06f, .03f});
+    }
+    auto* ids = b.upload(routes);
+    auto* weights = b.upload(probs);
     auto* gs = b.upload(std::vector<float>(E, 0.001f));
     auto *wg = bytes(E*I*D/2), *wu = bytes(E*I*D/2), *wd = bytes(E*I*D/2);
     auto *sg = bytes(E*I*D/16), *su = bytes(E*I*D/16), *sd = bytes(E*I*D/16);
     auto *shg = bf(I*D), *shu = bf(I*D), *shd = bf(I*D), *gl = bf(D);
-    auto *act = b.alloc<B>(K*I), *sh_act = b.alloc<B>(I), *logit = b.alloc<B>(1);
-    auto *out = b.alloc<B>(D), *hyper = b.alloc<B>(HC*D), *base = bf(HC*D), *inj = bf(HC);
-    check_prefill_variants("WARPGRID_Q4_MOE_DECODE_PACKED", "gfx1100_nvfp4_moe_decode_exact", [&](int fill) {
-        CHECK_HIP(hipMemset(act, fill, K*I*sizeof(B)));
-        CHECK_HIP(hipMemset(sh_act, fill, I*sizeof(B)));
-        CHECK_HIP(hipMemset(logit, fill, sizeof(B)));
-        CHECK_HIP(hipMemset(out, fill, D*sizeof(B)));
-        CHECK_HIP(hipMemcpy(hyper, base, HC*D*sizeof(B), hipMemcpyDeviceToDevice));
+    auto *act = b.alloc<B>(T*K*I), *sh_act = b.alloc<B>(T*I), *logit = b.alloc<B>(T);
+    auto *out = b.alloc<B>(T*D), *hyper = b.alloc<B>(T*HC*D), *base = bf(T*HC*D), *inj = bf(T*HC);
+    check_prefill_variants("WARPGRID_Q4_MOE_DECODE_PACKED", name, [&](int fill) {
+        CHECK_HIP(hipMemset(act, fill, T*K*I*sizeof(B)));
+        CHECK_HIP(hipMemset(sh_act, fill, T*I*sizeof(B)));
+        CHECK_HIP(hipMemset(logit, fill, T*sizeof(B)));
+        CHECK_HIP(hipMemset(out, fill, T*D*sizeof(B)));
+        CHECK_HIP(hipMemcpy(hyper, base, T*HC*D*sizeof(B), hipMemcpyDeviceToDevice));
         ink::launch_qwen4_moe_shared_nvfp4(x, ids, weights, wg, sg, gs, wu, su, gs, wd, sd, gs,
-            shg, shu, shd, gl, act, sh_act, logit, out, hyper, inj, HC, 1, D, I, I, K, nullptr, 0, E);
+            shg, shu, shd, gl, act, sh_act, logit, out, hyper, inj, HC, T, D, I, I, K, nullptr, 0, E, T > 1);
         CHECK_HIP(hipDeviceSynchronize());
         std::vector<uint16_t> result;
         for (auto [buf, size] : {std::pair{act, K*I}, {sh_act, I}, {logit, 1}, {out, D}, {hyper, HC*D}}) {
-            const auto bits = b.read(reinterpret_cast<uint16_t*>(buf), size);
+            const auto bits = b.read(reinterpret_cast<uint16_t*>(buf), T * size);
             for (auto v : bits) if ((v & 0x7f80) == 0x7f80) return std::vector<uint16_t>{};
             result.insert(result.end(), bits.begin(), bits.end());
         }
@@ -5366,7 +5372,9 @@ int main() {
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
         test_gfx1100_moe_prefill();
-        test_gfx1100_moe_decode();
+        test_gfx1100_moe_decode(1, "gfx1100_nvfp4_moe_decode_exact");
+        test_gfx1100_moe_decode(2, "gfx1100_nvfp4_moe_verify_two_exact");
+        test_gfx1100_moe_decode(3, "gfx1100_nvfp4_moe_verify_three_exact");
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
         test_gfx1100_decode_attention();

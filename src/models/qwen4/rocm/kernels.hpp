@@ -538,7 +538,7 @@ void launch_qwen4_moe_shared_nvfp4(
     __hip_bfloat16* out_or_null,
     __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
     int T, int D, int inter, int sh_inter, int K, hipStream_t stream,
-    int e_start = 0, int e_count = 256);
+    int e_start = 0, int e_count = 256, bool verify_rows = false);
 
 void launch_qwen4_hc_down_silu(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
