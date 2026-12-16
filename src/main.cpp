@@ -1772,6 +1772,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
+#if defined(WARPGRID_ROCM)
+            if (const auto* mtp = std::getenv("WARPGRID_Q4_MTP"); mtp && std::atoi(mtp) && !bench_mode)
+                throw std::runtime_error("Experimental Qwen4 ROCm MTP requires --bench");
+#endif
             qmodel.load(model_dir, max_seq, q4_chunk, max_slots);
 
             if (tp_size > 1 && tp_rank > 0) {
@@ -2081,6 +2085,8 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
                 if ((qmodel.df2.loaded || qmodel.spec_ngram) && qmodel.draft_k > 0) {
                     const bool is_ngram_only = !qmodel.df2.loaded;
+#elif defined(WARPGRID_ROCM)
+                if ((qmodel.df2.loaded || qmodel.mtp.enabled) && qmodel.draft_k > 0) {
 #else
                 if (qmodel.df2.loaded && qmodel.draft_k > 0) {
                     const bool is_ngram_only = false;
@@ -2091,6 +2097,17 @@ int main(int argc, char** argv) {
                     while ((int)gen.size() < bench_tokens) {
                         if (tok.is_stop_token(next_tok)) break;
                         int cur_k = std::min(k, bench_tokens - (int)gen.size());
+#if defined(WARPGRID_ROCM)
+                        if (qmodel.mtp.enabled) {
+                            if (pos >= qmodel.max_seq_len) break;
+                            cur_k = std::min({cur_k, qmodel.max_seq_len - pos - 1,
+                                              bench_tokens - (int)gen.size() - 1});
+                            if (cur_k == 0) {
+                                gen.push_back(qmodel.forward_and_greedy(&next_tok, 1, pos));
+                                break;
+                            }
+                        }
+#endif
                         if (cur_k <= 0) break;
                         auto s0 = std::chrono::steady_clock::now();
                         int n_draft = cur_k;
@@ -2207,7 +2224,11 @@ int main(int argc, char** argv) {
 #endif
                 if (spec_steps > 0) {
                     printf("%s: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+#if defined(WARPGRID_ROCM)
+                           qmodel.df2.loaded ? "DFlash2" : "MTP",
+#else
                            qmodel.df2.loaded ? "DFlash2" : "NgramSpec",
+#endif
                            qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
                            100.0 * spec_accepted / std::max(1, spec_drafted),
                            (double)(spec_accepted + spec_steps) / spec_steps,

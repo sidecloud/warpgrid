@@ -89,6 +89,13 @@ The GPU tests `gfx1100_decode_attention_exact` and
 `gfx1100_decode_attention_workspace` cover dense and sparse contexts,
 partial groups, and fallback when the workspace is too small.
 
+## Native speculative decode on gfx1100
+
+The [MTP experiment](QWEN4_ROCM_MTP.md) uses the BF16 head in the NVFP4
+checkpoint. Run the optional paired model test to compare greedy generation
+with one or two proposals, including forced rejections and streamed prefixes.
+The default decode path and the server remain unchanged.
+
 ## Integration checks
 
 Run in a ROCm environment with a single visible gfx1100 device, a mounted

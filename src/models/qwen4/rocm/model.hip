@@ -780,6 +780,8 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __hip_bfloat16* A, const
     }
 }
 
+#include "mtp_gfx1100.hiph"
+
 void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
     if (tp_size > 1) {
@@ -876,6 +878,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const bool mapped_gfx1100 = max_slots == 1 && prop.canMapHostMemory && prop.warpSize == 32 &&
         std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
         (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
+    const char* mtp_env = std::getenv("WARPGRID_Q4_MTP");
+    if (mtp_env && std::atoi(mtp_env)) {
+        if (!mapped_gfx1100 || !cold_moe_active || fast_fp8 || !dflash2_dir.empty() ||
+            draft_k < 0 || draft_k > 2)
+            throw std::runtime_error("Native MTP requires gfx1100, one slot, cold MoE, BF16 dense weights, "
+                                     "no DFlash2 and --draft-k 1 or 2");
+        mtp.enabled = true;
+        if (!draft_k) draft_k = 1;
+    }
     kv_gather = kv_stream && mapped_gfx1100 &&
         cfg.head_dim == 256 && kv_heads_loc == 2 && cfg.indexer_compress_ratio == 4 &&
         cfg.indexer_budget > 0 && cfg.indexer_budget % 4 == 0 &&
@@ -1724,6 +1735,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     draft_k, max_k, df2.block_size);
             draft_k = max_k;
         }
+    }
+    if (mtp.enabled) load_mtp(scratch);
+    if (df2.loaded || mtp.enabled) {
         size_t ssm_one = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         size_t conv_one = sizeof(__hip_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t qsa_tail_one = sizeof(__hip_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
@@ -2028,6 +2042,7 @@ void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
 }
 
 void Qwen4Model::reset_cache(int slot_id) {
+    mtp.position = mtp.verify_start = mtp.pending_anchor = -1;
     auto& sl = slots[slot_id];
     int lin_conv_dim = lin_conv_dim_loc;
     size_t conv_bytes = sizeof(__hip_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
@@ -2150,6 +2165,7 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
 void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || kv_pool_k.empty()) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+    mtp.position = mtp.verify_start = mtp.pending_anchor = -1;
 
     auto& sl = slots[slot_id];
     const auto& sn = snapshots[snap_id];
@@ -2671,7 +2687,7 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
         throw std::logic_error("Cold-MoE pinned DMA ring not initialized");
     }
 
-    // For one token the router can write eight expert IDs directly into the
+    // For decode and MTP verification the router can write directly into the
     // pinned buffer. Wait before the CPU reads them or changes any pool slot.
     const bool mapped = d_mapped_route && d_topk_ids_in == d_mapped_route;
     const int32_t* topk = mapped ? d_h_pool_ids_pinned : h_topk.data();
@@ -2734,7 +2750,7 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
     //    replace_expert_slot onto the 32-slot pinned async DMA ring.
     double batch_pread_ms = 0.0, batch_upload_ms = 0.0;
     long batch_misses = 0;
-    if (T == 1 && expert_gather && d_cold_ram && !cold_misses.empty() &&
+    if ((T == 1 || (mtp.enabled && T <= 3)) && expert_gather && d_cold_ram && !cold_misses.empty() &&
         cold_misses.size() <= Qwen4ExpertBatch::capacity) {
         Qwen4ExpertBatch batch{};
         for (size_t i = 0; i < cold_misses.size(); ++i) {
@@ -2894,6 +2910,10 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
 }
 
 int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, int slot_id, bool save_verify_snaps) {
+    if (mtp.enabled && save_verify_snaps &&
+        (count < 2 || count > 3 || mtp.pending_anchor < 0 || mtp.pending_anchor != tokens[0] ||
+         first_pos != mtp.position || mtp.verify_start >= 0))
+        throw std::logic_error("Invalid MTP verification window");
     if (count < 1 || count > prefill_mega_chunk_size() || first_pos < 0 || first_pos > max_seq_len - count ||
         (save_verify_snaps && count > max_batch_tokens))
         throw std::out_of_range("Qwen4 forward exceeds --max-chunk or --max-seq-len");
@@ -2918,12 +2938,13 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     // The same single-layer stage is reused throughout the forward. Start
     // each history upload after the previous attention has finished reading
     // it, overlapping the following MoE and linear layers. Join before QK prep.
-    const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0;
-    const bool gather_history = kv_gather && count == 1 && first_pos >= cfg.indexer_budget &&
-                                !save_verify_snaps && !df2.loaded;
+    const bool mtp_verify = mtp.enabled && save_verify_snaps;
+    const bool decode = (count == 1 && !save_verify_snaps && !df2.loaded) || mtp_verify;
+    const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0 && !mtp_verify;
+    const bool gather_history = kv_gather && decode && first_pos >= cfg.indexer_budget;
     // The graph and batch paths that normally use d_attn_split are idle here.
     std::span<float> decode_scratch;
-    if (count == 1 && !save_verify_snaps && !df2.loaded && d_attn_split)
+    if (decode && d_attn_split)
         decode_scratch = {d_attn_split, (size_t)attn_split_cap_ts * q_heads_loc * 258};
     auto load_history = [&](int fi, hipStream_t dst_stream) {
         const size_t bytes = sizeof(__hip_bfloat16) * (size_t)first_pos * kv_dim;
@@ -3276,12 +3297,17 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 T, start_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
                 cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream,
                 save_verify_snaps ? sl.verify_qsa_tail_snaps[lw.full_idx] : nullptr);
-            launch_qwen4_sparse_attn(
-                d_attn_q, d_attn_gate, kc, vc,
-                d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out,
-                T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
-                cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
-                stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr, decode_scratch);
+            // Each verification row must use the same causal prefix and
+            // reduction order as an ordinary single-token decode.
+            for (int row = 0; row < (mtp_verify ? T : 1); ++row) {
+                launch_qwen4_sparse_attn(
+                    d_attn_q + row * q_dim, d_attn_gate + row * q_dim, kc, vc,
+                    d_idx_q + row * cfg.indexer_n_heads * cfg.indexer_head_dim,
+                    sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out + row * q_dim,
+                    mtp_verify ? 1 : T, start_pos + row, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                    stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr, decode_scratch);
+            }
             if (start_pos + T == first_pos + count) prefetch_history(lw.full_idx + 1);
             sync_mark(prof.full_attn_ms, ev0, ev1);
 
@@ -3293,8 +3319,14 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         run_hc_pre(lw.mlp_hc, true, true);
 
         mark_start();
-        gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
-        const bool mapped = T == 1 && lw.moe_cold && d_mapped_route && !save_verify_snaps && !df2.loaded;
+        if (mtp_verify) {
+            for (int row = 0; row < T; ++row)
+                gemm_bf16(1, E, D, d_mixed + row * D, lw.moe_gate, d_router_logits + row * E);
+        } else {
+            gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+        }
+        const bool mapped = lw.moe_cold && d_mapped_route &&
+                            (mtp_verify || (T == 1 && !save_verify_snaps && !df2.loaded));
         auto* route_ids = mapped ? d_mapped_route : d_topk_ids;
         launch_qwen4_moe_router(d_router_logits, route_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if (lw.moe_cold) {
@@ -3308,7 +3340,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     pool_w_down, pool_w_down_sc, pool_w_down_gs,
                     lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
                     d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots, mtp_verify);
             } else if (T >= 32) {
                 // Pool-aware grouped prefill: the grouped path is generic over the
                 // "expert index" — feeding the pool-slot ids (d_topk_pool_ids) and
@@ -3395,6 +3427,15 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             sync_mark(prof.hc_ms, ev0, ev1);
         }
 
+        if (mtp.enabled && l + 1 == cfg.num_hidden_layers) {
+            if (mtp_verify) {
+                mtp.verify_start = start_pos;
+                Q4_HIP_CHECK(hipMemcpyAsync(mtp.verified, cur_hyper, sizeof(__hip_bfloat16) * T * hc_D,
+                                             hipMemcpyDeviceToDevice, stream));
+            } else {
+                mtp_append(cur_hyper, h_tokens, T, start_pos);
+            }
+        }
         if (df2.loaded && d_aux_taps && tap_mode != 1) {
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
                 if (df2.target_layer_ids[ti] == l) {
@@ -3779,12 +3820,33 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
 }
 
 void Qwen4Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    if (mtp.enabled) {
+        if (mtp.verify_start < 0) return; // Prefill already appended the actual chunk.
+        if (start_pos != mtp.verify_start || count < 1 || count > slots[0].last_verify_L || slot_id != 0)
+            throw std::logic_error("Invalid MTP verification commit");
+        mtp_append(mtp.verified, slots[0].h_verify_tokens, count, start_pos);
+        slot_prefilled_pos[0] = start_pos + count;
+        mtp.verify_start = mtp.pending_anchor = -1;
+        return;
+    }
     if (!df2.loaded || !d_aux_taps || count <= 0) return;
     df2.store_context_kv(d_aux_taps + (size_t)aux_tok_offset * cfg.hidden_size, max_batch_tokens, count, start_pos, slot_id);
 }
 
 void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                               const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
+    if (mtp.enabled) {
+        if (slot_id || anchor_pos != mtp.position || anchor_pos < 1 || mtp.pending_anchor >= 0 ||
+            anchor_tok < 0 || anchor_tok >= cfg.vocab_size ||
+            num_draft < 1 || num_draft > draft_k || anchor_pos >= max_seq_len - num_draft || h_out_q)
+            throw std::logic_error("Invalid native MTP draft request");
+        mtp.pending_anchor = anchor_tok;
+        for (int i = 0; i < num_draft; ++i) {
+            anchor_tok = mtp_step(i ? d_ple_key : mtp.last, &anchor_tok, 1, anchor_pos - 1 + i, true);
+            h_out_drafts[i] = anchor_tok;
+        }
+        return;
+    }
     if (!df2.loaded) return;
     df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
     if (h_out_q) {
@@ -4068,6 +4130,7 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
 }
 
 void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    if (mtp.enabled && slot_id != 0) throw std::logic_error("MTP requires slot zero");
     auto& sl = slots[slot_id];
     Q4_HIP_CHECK(hipMemcpyAsync(sl.h_ple_hist_pre, sl.ple_tok_hist, sizeof(sl.h_ple_hist_pre), hipMemcpyDeviceToHost, stream));
     Q4_HIP_CHECK(hipStreamSynchronize(stream));
@@ -4098,7 +4161,10 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     }
 
     forward_hidden(h_tokens, L, start_pos, slot_id, !sl.verify_conv_snaps.empty());
-    linear_proj(L, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
+    if (mtp.enabled)
+        launch_bf16_gemv(d_mixed, lm_head_w, d_logits, L, cfg.vocab_size, cfg.hidden_size, stream);
+    else
+        linear_proj(L, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
     launch_qwen4_argmax_batch(d_logits, L, cfg.vocab_size, d_verify_argmax, stream);
     Q4_HIP_CHECK(hipMemcpyAsync(h_out_tokens, d_verify_argmax, sizeof(int32_t) * L, hipMemcpyDeviceToHost, stream));
     Q4_HIP_CHECK(hipStreamSynchronize(stream));
@@ -4113,6 +4179,7 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     float min_p,
     const DryRepetitionTracker* dry_tracker,
     int slot_id) {
+    if (mtp.enabled) throw std::logic_error("Native MTP supports greedy verification only");
     auto& sl = slots[slot_id];
     Q4_HIP_CHECK(hipMemcpyAsync(sl.h_ple_hist_pre, sl.ple_tok_hist, sizeof(sl.h_ple_hist_pre), hipMemcpyDeviceToHost, stream));
     Q4_HIP_CHECK(hipStreamSynchronize(stream));
