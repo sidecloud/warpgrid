@@ -102,12 +102,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto copy_stream = model.kv_copy_stream;
+    auto* mapped_route = model.d_mapped_route;
     model.kv_copy_stream = nullptr;
+    model.d_mapped_route = nullptr;
     model.kv_gather = false;
     setenv("WARPGRID_Q4_WMMA_FAST", "0", 1);
     setenv("WARPGRID_Q4_QSA_TILED", "0", 1);
     const auto ref = run(chunk);
     model.kv_copy_stream = copy_stream;
+    model.d_mapped_route = mapped_route;
     model.kv_gather = true;
     setenv("WARPGRID_Q4_WMMA_FAST", "1", 1);
     setenv("WARPGRID_Q4_QSA_TILED", "1", 1);

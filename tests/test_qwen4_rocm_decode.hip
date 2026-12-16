@@ -69,10 +69,10 @@ int main(int argc, char** argv) {
     const int max_prompt = full ? 524288 : 65536;
     ink::Qwen4Model m;
     m.load(argv[1], max_prompt + steps, 2048, 1);
-    if (!m.kv_gather || !m.expert_gather || !m.d_cold_ram || m.num_snapshots < 1 ||
+    if (!m.kv_gather || !m.expert_gather || !m.d_cold_ram || !m.d_mapped_route || m.num_snapshots < 1 ||
         !m.hicache_host_backed ||
         m.fast_fp8 || !m.ngram_bf16 || m.cfg.indexer_budget != 2048) {
-        std::fprintf(stderr, "Expected gfx1100, both gathers, streamed prefix, BF16 n-grams and QSA budget 2048\n");
+        std::fprintf(stderr, "Expected gfx1100, mapped router, both gathers, streamed prefix, BF16 n-grams and QSA budget 2048\n");
         return 1;
     }
     const int window = m.prefill_mega_chunk_size();
@@ -107,6 +107,8 @@ int main(int argc, char** argv) {
         sync(m);
         // Warm the LRU with the same decode sequence before the reference and all variants.
         decode(m, end, next, "warmup");
+        auto* mapped_route = m.d_mapped_route;
+        m.d_mapped_route = nullptr;
         m.expert_gather = false;
         m.kv_gather = false;
         setenv("WARPGRID_Q4_QSA_DECODE_RADIX", "0", 1);
@@ -126,8 +128,10 @@ int main(int argc, char** argv) {
         if (!check("kv", true, false, false) ||
             !check("experts", false, true, false) ||
             !check("radix", false, false, true) ||
-            !check("combined", true, true, true)) return 1;
-        std::printf("PASS prompt=%d 4 x %d greedy tokens and %zu bit-exact logits per path\n",
+            !check("gathers_radix", true, true, true)) return 1;
+        m.d_mapped_route = mapped_route;
+        if (!check("combined", true, true, true)) return 1;
+        std::printf("PASS prompt=%d 5 x %d greedy tokens and %zu bit-exact logits per path\n",
                     end, steps, ref.logits.size());
         start = end;
     }

@@ -1,8 +1,9 @@
 # Qwen4 ROCm review guide for gfx1100
 
 The integration branch `feat/qwen4-rocm-rdna3-streaming` exercises all seven
-changes together. Review each topic against the base in the table. The
-starting point is [upstream main at e5caade](https://github.com/cglab-public/warpgrid/commit/e5caade3751d327df92fbba7d669e3ad65f3114f).
+topics together with a single-token routing optimization. Review each
+topic against the base in the table. The starting point is
+[upstream main at e5caade](https://github.com/cglab-public/warpgrid/commit/e5caade3751d327df92fbba7d669e3ad65f3114f).
 
 ## What is already upstream
 
@@ -31,8 +32,22 @@ use those implementations. No RDNA4-specific tuning is included.
 The warmup topic uses the table abstraction introduced by BF16 loading.
 Review that one-commit delta against the BF16 branch. After BF16 lands,
 rebase just the warmup commit onto the updated main. No other topic needs
-a preceding feature. The paired decode test and this guide belong only to
-integration.
+a preceding feature.
+
+## Single-token routing on the integration branch
+
+On a single-slot gfx1100 model with Cold-MoE and eight experts per token,
+the router can write the eight expert IDs directly to mapped host memory.
+After the existing stream synchronization, the CPU looks up the pool slots
+and writes their IDs into the same buffer. The MoE kernels read those IDs
+on the same stream before the next router runs. This saves two explicit
+32-byte HIP copies per layer. Expert weights and routing precision are
+unchanged.
+
+The fast path is enabled by default for one token when mapping succeeds.
+Multi-token batches, DFlash2 and speculative verification keep the copy
+path. Set `WARPGRID_Q4_MAPPED_ROUTER=0` before loading to force copies.
+The Cold-MoE startup line reports whether the mapping is available.
 
 ## Integration checks
 
@@ -59,9 +74,12 @@ python3 tests/test_qwen4_chat.py
 
 The decode test restores a common prefix at 8K and 64K. It compares
 128 greedy token IDs and all vocabulary logits at the first eight steps
-and the final step. Each of the three decode changes runs alone, then all
-run together. Use `--long` for additional 256K and 512K prefixes. The
-control uses the same weights, table precision and host allocation.
+and the final step. The test checks KV gather, expert gather and radix
+selection individually against `copies`. Compare `gathers_radix` with
+`combined` to isolate the mapped router with all three enabled. Leave
+`WARPGRID_Q4_MAPPED_ROUTER` unset for this test so it can exercise both
+paths. Use `--long` for additional 256K and 512K prefixes. The control
+uses the same weights, table precision and host allocation.
 The replay warms the expert LRU but does not reset its eviction counters.
 These timings are diagnostic. They are sensitive to cache history.
 
