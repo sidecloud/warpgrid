@@ -3689,6 +3689,8 @@ __global__ void qwen4_gather_kv_gfx1100_kernel(
     stage_v[j] = v;
 }
 
+#include "attn_decode_gfx1100.hiph"
+
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
     __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
@@ -3697,7 +3699,7 @@ void launch_qwen4_sparse_attn(
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream, const Qwen4MappedKV* history) {
+    hipStream_t stream, const Qwen4MappedKV* history, std::span<float> decode_scratch) {
     if (T <= 0) return;
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
@@ -3743,6 +3745,17 @@ void launch_qwen4_sparse_attn(
                            sel_ptr, group_budget, start_pos,
                            reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
                            reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
+    }
+    if (T == 1 && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
+        head_dim == gfx1100_attn::dim && compress_ratio == 4 && budget == gfx1100_attn::budget &&
+        decode_scratch.size() >= gfx1100_attn::scratch_floats &&
+        reinterpret_cast<uintptr_t>(decode_scratch.data()) % alignof(uint4) == 0 && q4_host_is_gfx1100()) {
+        const char* setting = std::getenv("WARPGRID_Q4_ATTN_DECODE");
+        if (!setting || std::atoi(setting) != 0) {
+            gfx1100_attn::launch(q, gate, k_cache, v_cache, sel_ptr, out,
+                                 start_pos + 1, decode_scratch.data(), stream);
+            return;
+        }
     }
     if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8 && q4_host_is_gfx950() && T >= 16) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,

@@ -1,7 +1,7 @@
 # Qwen4 ROCm review guide for gfx1100
 
 The integration branch `feat/qwen4-rocm-rdna3-streaming` exercises all seven
-topics together with two single-token MoE optimizations. Review each
+topics together with single-token MoE and attention optimizations. Review each
 topic against the base in the table. The starting point is
 [upstream main at e5caade](https://github.com/cglab-public/warpgrid/commit/e5caade3751d327df92fbba7d669e3ad65f3114f).
 
@@ -67,6 +67,28 @@ The GPU test `gfx1100_nvfp4_moe_decode_exact` compares both paths on
 non-contiguous pool slots. It checks routed and shared activations, the
 shared gate logit, the combined output and all four updated streams.
 
+## Ordered single-token attention on gfx1100
+
+The original GQA kernel launches only two workgroups for one query with
+two KV heads. The gfx1100 path assigns a workgroup to each key and KV
+head. Eight waves compute the query-key scores and the first wave copies
+the value row into the order used by attention. A prefix maximum scan
+computes the two exponential factors for each score. Each output channel
+then runs the same FP32 recurrences in the same order as the reference.
+This avoids rounding differences from merging separately normalized
+partial sums. The selector and the number of KV rows fetched are unchanged.
+
+This path reuses the existing split-attention workspace. It requires a
+single query, at least 32 visible tokens, 16 query heads, two KV heads,
+head dimension 256, four-token groups and a 2,048-token budget. Both dense
+and selected histories include the current token. Batched prefill,
+speculative verification and DFlash2 keep their existing paths.
+Set `WARPGRID_Q4_ATTN_DECODE=0` to force the original attention kernel.
+
+The GPU tests `gfx1100_decode_attention_exact` and
+`gfx1100_decode_attention_workspace` cover dense and sparse contexts,
+partial groups, and fallback when the workspace is too small.
+
 ## Integration checks
 
 Run in a ROCm environment with a single visible gfx1100 device, a mounted
@@ -95,7 +117,8 @@ The decode test restores a common prefix at 8K and 64K. It compares
 and the final step. The test checks KV gather, expert gather and radix
 selection individually against `copies`. Compare `gathers_radix` with
 `mapped_router` to isolate mapped routing. Compare `mapped_router` with
-`combined` to isolate packed NVFP4 decode. Leave `WARPGRID_Q4_MAPPED_ROUTER`
+`packed_moe` for packed NVFP4 decode, then `packed_moe` with `combined`
+for ordered single-query attention. Leave `WARPGRID_Q4_MAPPED_ROUTER`
 unset so the test can exercise both paths. Use `--long` for additional
 256K and 512K prefixes. The control uses the same weights, table
 precision and host allocation.

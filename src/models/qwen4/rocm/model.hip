@@ -2921,6 +2921,10 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0;
     const bool gather_history = kv_gather && count == 1 && first_pos >= cfg.indexer_budget &&
                                 !save_verify_snaps && !df2.loaded;
+    // The graph and batch paths that normally use d_attn_split are idle here.
+    std::span<float> decode_scratch;
+    if (count == 1 && !save_verify_snaps && !df2.loaded && d_attn_split)
+        decode_scratch = {d_attn_split, (size_t)attn_split_cap_ts * q_heads_loc * 258};
     auto load_history = [&](int fi, hipStream_t dst_stream) {
         const size_t bytes = sizeof(__hip_bfloat16) * (size_t)first_pos * kv_dim;
         Q4_HIP_CHECK(hipMemcpyAsync(d_k_stage, sl.k_mirror[fi], bytes, hipMemcpyHostToDevice, dst_stream));
@@ -3277,7 +3281,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out,
                 T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                 cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
-                stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr);
+                stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr, decode_scratch);
             if (start_pos + T == first_pos + count) prefetch_history(lw.full_idx + 1);
             sync_mark(prof.full_attn_ms, ev0, ev1);
 

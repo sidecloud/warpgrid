@@ -5230,6 +5230,50 @@ static void test_gfx1100_long_qsa() {
     check_prefill_variants("WARPGRID_Q4_QSA_DECODE_RADIX", "gfx1100_decode_qsa_ties_exact", decode);
 }
 
+static void test_gfx1100_decode_attention() {
+    constexpr int rows = 8196, dim = 16 * 256, kv = 2 * 256;
+    constexpr size_t capacity = 256 * 16 * 258;  // single-slot split workspace
+    PrefillBuffers b;
+    std::mt19937 rng(638);
+    auto bf = [&](int n, float scale) {
+        std::vector<__hip_bfloat16> data(n);
+        for (auto& v : data) v = h_f2bf((int(rng() % 8193) - 4096) * scale / 4096.0f);
+        return b.upload(data);
+    };
+    auto *q = bf(dim, 3), *gate = bf(dim, 2), *k = bf(rows * kv, 3), *v = bf(rows * kv, 1);
+    auto *iq = bf(4 * 128, 1), *ck = bf(rows / 4 * 128, 1);
+    auto *scores = b.alloc<float>(rows / 4), *scratch = b.alloc<float>(capacity);
+    auto* sel = b.alloc<int32_t>(512);
+    auto* out = b.alloc<__hip_bfloat16>(dim);
+    bool used = false, ok = true;
+    check_prefill_variants("WARPGRID_Q4_ATTN_DECODE", "gfx1100_decode_attention_exact", [&](int fill) {
+        std::vector<uint16_t> result;
+        for (int n : {1, 31, 127, 128, 511, 512, 1023, 2047, 2048, 2049, 2050, 2051, 2052, 8195}) {
+            auto run = [&](size_t available) {
+                CHECK_HIP(hipMemset(out, fill, dim * 2));
+                CHECK_HIP(hipMemset(scratch, 0xff, capacity * sizeof(float)));
+                ink::launch_qwen4_sparse_attn(q, gate, k, v, iq, ck, scores, sel, out,
+                    1, n - 1, 16, 2, 256, 4, 128, 4, 2048, nullptr, nullptr, {scratch, available});
+                CHECK_HIP(hipDeviceSynchronize());
+                return b.read(reinterpret_cast<uint16_t*>(out), dim);
+            };
+            const auto actual = run(capacity);
+            for (uint16_t bits : actual) ok &= (bits & 0x7f80) != 0x7f80;
+            result.insert(result.end(), actual.begin(), actual.end());
+            if (n == 8195) {
+                // Ensure we really exercised both kernels, including the fallback.
+                const bool touched = std::isfinite(b.read(scratch, 1)[0]);
+                if (fill == 0xa5) used = touched;
+                else ok &= !touched;
+                ok &= run(1) == actual;
+                ok &= !std::isfinite(b.read(scratch, 1)[0]);
+            }
+        }
+        return result;
+    });
+    check_true("gfx1100_decode_attention_workspace", used && ok);
+}
+
 // Poison the stage except for the token written by QK prep. The host copy
 // of that token deliberately differs, so accidentally fetching it will fail.
 static void test_gfx1100_decode_kv() {
@@ -5325,6 +5369,7 @@ int main() {
         test_gfx1100_moe_decode();
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
+        test_gfx1100_decode_attention();
         test_gfx1100_decode_kv();
     }
     test_qwen4_rocm_wave5_fused_parity();
