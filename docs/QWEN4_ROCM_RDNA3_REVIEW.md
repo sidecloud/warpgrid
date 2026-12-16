@@ -1,0 +1,77 @@
+# Qwen4 ROCm review guide for gfx1100
+
+The integration branch `feat/qwen4-rocm-rdna3-streaming` exercises all seven
+changes together. Review each topic against the base in the table. The
+starting point is [upstream main at e5caade](https://github.com/cglab-public/warpgrid/commit/e5caade3751d327df92fbba7d669e3ad65f3114f).
+
+## What is already upstream
+
+[Upstream PR 85](https://github.com/cglab-public/warpgrid/pull/85) includes
+wave32 WMMA for routed MoE, layer-major prefill, streamed KV with prefetch,
+tiled QSA and the prefill radix selector. The Qwen4 chat template already
+handles added reasoning tokens. See the [prefill guide](QWEN4_RDNA3_PREFILL.md)
+and `test_qwen4_added_controls_and_thinking_switch` for the existing behavior.
+
+The starting revision also provides the HiCache host budget planner and
+the asynchronous Cold-MoE ring with a bounded RAM tier. The topics below
+use those implementations. No RDNA4-specific tuning is included.
+
+## Review order and acceptance checks
+
+| Topic and scope | Branch | Base | What to verify |
+| --- | --- | --- | --- |
+| [BF16 plan selection](QWEN4_ROCM_BF16_AUTOTUNE.md) | `feat/qwen4-rocm-bf16-autotune` | main | Compare short-prompt logits across two processes. Timing stays on by default. |
+| [Long QSA decode](QWEN4_RDNA3_PREFILL.md#single-query-qsa-selection) | `perf/qwen4-rocm-rdna3-qsa-decode` | main | Check exact selected groups, ties and attention output. The threshold is 4,096 groups. |
+| [Selective KV reads](QWEN4_ROCM_KV_GATHER.md) | `perf/qwen4-rocm-rdna3-kv-gather` | main | Compare mapped reads with full copies at budget boundaries and partial groups. |
+| [Mapped expert reads](QWEN4_ROCM_EXPERT_GATHER.md) | `perf/qwen4-rocm-rdna3-expert-gather` | main | Check the packed records, rollback and bounded-cache fallback. Pinning the full RAM tier requires explicit opt-in. |
+| [Streamed prefix reuse](QWEN4_ROCM_STREAMED_PREFIX.md) | `feat/qwen4-rocm-streamed-prefix` | main | Overwrite the live mirror, restore fragmented blocks and compare continuation logits. Verify cache counts over HTTP. |
+| [External BF16 n-grams](QWEN4_ROCM_BF16_NGRAMS.md) | `feat/qwen4-rocm-bf16-ngrams` | main | Compare 16 heads with the original table. Verify the checkpoint FP8 path with the option unset. |
+| [Sequential table warmup](QWEN4_ROCM_NGRAM_WARMUP.md) | `feat/qwen4-rocm-ngram-warmup` | `feat/qwen4-rocm-bf16-ngrams` | Measure startup I/O separately from the first request for each table format. |
+
+The warmup topic uses the table abstraction introduced by BF16 loading.
+Review that one-commit delta against the BF16 branch. After BF16 lands,
+rebase just the warmup commit onto the updated main. No other topic needs
+a preceding feature. The paired decode test and this guide belong only to
+integration.
+
+## Integration checks
+
+Run in a ROCm environment with a single visible gfx1100 device, a mounted
+NVFP4 checkpoint and matching BF16 n-gram shards. The mapped expert tier
+pins about 17 GiB on the host for this checkpoint. Allow additional RAM
+for the KV mirror, HiCache, model files and the OS.
+
+```sh
+make -j4 ROCM=1 ROCM_ARCH=gfx1100 all tests/test_host tests/test_rocm_kernels \
+    tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
+./tests/test_host
+./tests/test_rocm_kernels
+export WARPGRID_Q4_KV_STREAM=1 WARPGRID_Q4_KV_PREFETCH=1
+export WARPGRID_Q4_COLD_MOE=1 WARPGRID_Q4_COLD_RAM_TIER=1
+export WARPGRID_Q4_COLD_POOL=3072 WARPGRID_Q4_EXPERT_GATHER=1
+export WARPGRID_Q4_PREFIX_CACHE=1 WARPGRID_Q4_PREFIX_GB=12
+export WARPGRID_Q4_NVME_PLE=1 WARPGRID_Q4_NGRAM_BF16=/models/qwen4-ngram-bf16
+export WARPGRID_Q4_BF16_AUTOTUNE=0
+./tests/test_qwen4_rocm_prefill /models/qwen4-nvfp4
+./tests/test_qwen4_rocm_decode /models/qwen4-nvfp4
+python3 tests/test_qwen4_chat.py
+```
+
+The decode test restores a common prefix at 8K and 64K. It compares
+128 greedy token IDs and all vocabulary logits at the first eight steps
+and the final step. Each of the three decode changes runs alone, then all
+run together. Use `--long` for additional 256K and 512K prefixes. The
+control uses the same weights, table precision and host allocation.
+The replay warms the expert LRU but does not reset its eviction counters.
+These timings are diagnostic. They are sensitive to cache history.
+
+Use `python3 tests/test_qwen4_chat.py --prefix-long` separately for real
+tokenization, exact cache hits and answer retrieval at 256K and 512K.
+Keep table precision fixed for performance comparisons. Changing from
+FP8 to BF16 can legitimately change model output.
+
+For an upstream submission follow [CONTRIBUTING.md](../CONTRIBUTING.md).
+Run the standardized `make bench-pr` profile on the current main and the
+individual topic with otherwise identical settings. Record hardware,
+toolchain, quality results, throughput and TTFT. Include startup cost for
+storage changes and peak host memory for mapped allocations.
