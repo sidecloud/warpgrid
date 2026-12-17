@@ -377,6 +377,58 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     EXPECT_EQ(misses[0].second, failed_slot);
 }
 
+static void test_qwen4_rocm_indexed_victims() {
+    // The index must pick exactly the same slots as the shared linear scan.
+    std::mt19937 rng(20261217);
+    ink::Qwen4ColdExpertLru scan, tree;
+    std::vector<int> a, b;
+    std::vector<std::pair<int, int>> ma, mb;
+    for (int cap : {1, 3, 16, 31, 257, 3072}) {
+        scan.init(cap);
+        tree.init(cap, 256, true);
+        std::vector<int32_t> experts(256);
+        for (int i = 0; i < 256; ++i) experts[i] = i;
+        for (int i = 0; i < 1600; ++i) {
+            const int layer = int(rng() % 20);
+            const int n = std::min(cap, i % 59 == 0 ? 256 : 8);
+            std::shuffle(experts.begin(), experts.end(), rng);
+            if (i % 103 == 0) {
+                scan.populate_contiguous(layer, cap - n, n);
+                tree.populate_contiguous(layer, cap - n, n);
+            }
+            if (i % 71 == 0) {
+                scan.invalidate_slot_range(0, n);
+                tree.invalidate_slot_range(0, n);
+            }
+            scan.reserve_batch(layer, experts.data(), n, a, ma);
+            tree.reserve_batch(layer, experts.data(), n, b, mb);
+            ink::Qwen4ColdExpertLru::BatchPinGuard ga{&scan, &a}, gb{&tree, &b};
+            EXPECT_TRUE(a == b && ma == mb);
+            for (const auto& [id, slot] : ma) {
+                const bool fail = rng() % 127 == 0;
+                for (auto* pool : {&scan, &tree}) {
+                    EXPECT_TRUE(pool->is_pinned(slot));
+                    try {
+                        pool->install_miss(layer, id, slot, [fail] {
+                            if (fail) throw std::runtime_error("simulated upload failure");
+                        });
+                    } catch (const std::runtime_error&) {
+                        EXPECT_TRUE(fail);
+                    }
+                    EXPECT_EQ(pool->slot_owner(slot), fail ? -1 : layer * 256 + id);
+                }
+            }
+        }
+        EXPECT_EQ(tree.hits(), scan.hits());
+        EXPECT_EQ(tree.misses(), scan.misses());
+        EXPECT_EQ(tree.evictions(), scan.evictions());
+        EXPECT_TRUE(tree.lfu_decays() > 0);
+        EXPECT_EQ(tree.lfu_decays(), scan.lfu_decays());
+        for (int slot = 0; slot < cap; ++slot)
+            EXPECT_EQ(tree.slot_owner(slot), scan.slot_owner(slot));
+    }
+}
+
 static void test_qwen4_rocm_cold_moe_read_batch_and_ram_tier() {
     namespace fs = std::filesystem;
     const auto path = fs::temp_directory_path() /
@@ -16633,6 +16685,7 @@ int main() {
     run_test("test_qwen4_config_load_defaults_and_overrides", test_qwen4_config_load_defaults_and_overrides);
     run_test("test_gfx11_nvfp4_unpack", test_gfx11_nvfp4_unpack);
     run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
+    run_test("test_qwen4_rocm_indexed_victims", test_qwen4_rocm_indexed_victims);
     run_test("test_qwen4_rocm_cold_moe_read_batch_and_ram_tier", test_qwen4_rocm_cold_moe_read_batch_and_ram_tier);
     run_test("test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery", test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery);
     run_test("test_safetensors_header_validation_errors", test_safetensors_header_validation_errors);

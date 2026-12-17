@@ -1387,7 +1387,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             cold_pool_slots, pool_budget_gb, cold_stage_layout.raw_bytes,
             total_experts, 4096, cfg.num_experts, max_pool_bytes);
         const size_t S = static_cast<size_t>(cold_pool_slots);
-        cold_lru.init(cold_pool_slots, cfg.num_experts);
+        cold_lru.init(cold_pool_slots, cfg.num_experts, mapped_gfx1100);
         pool_w_gate    = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_w_one));
         pool_w_gate_sc = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_sc_one));
         pool_w_gate_gs = reinterpret_cast<float*>(gpu_alloc(S * sizeof(float)));

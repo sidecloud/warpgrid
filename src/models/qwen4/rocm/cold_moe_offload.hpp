@@ -343,6 +343,9 @@ class Qwen4ColdExpertLru {
 
     std::vector<SlotEntry> slots_;
     std::unordered_map<int, int> key_to_slot_;
+    // Optional tournament tree for large gfx1100 pools. Leaves [N,2N)
+    // name unpinned slots. Each internal node holds its best candidate.
+    std::vector<int> victims_;
     int experts_per_layer_ = 256;
     uint64_t tick_ = 1;
     uint64_t hits_ = 0;
@@ -350,12 +353,52 @@ class Qwen4ColdExpertLru {
     uint64_t evictions_ = 0;
     uint64_t lfu_decays_ = 0;
 
+    // Match expert_victim, including first-free order for non-power-of-two
+    // capacities. The left child need not have the lower slot number.
+    int better_victim(int a, int b) const {
+        if (a < 0) return b;
+        if (b < 0) return a;
+        const auto& x = slots_[a];
+        const auto& y = slots_[b];
+        if (x.owner < 0 || y.owner < 0) {
+            if (x.owner >= 0) return b;
+            if (y.owner >= 0) return a;
+            return std::min(a, b);
+        }
+        auto rx = TierLfuAgedLruPolicy::rank(x.freq, x.last_used, capacity());
+        auto ry = TierLfuAgedLruPolicy::rank(y.freq, y.last_used, capacity());
+        if (rx != ry) return rx < ry ? a : b;
+        if (x.last_used != y.last_used) return x.last_used < y.last_used ? a : b;
+        return std::min(a, b);
+    }
+
+    void rebuild_victims() {
+        if (victims_.empty()) return;
+        const int n = capacity();
+        for (int i = 0; i < n; ++i) victims_[n + i] = slots_[i].pinned ? -1 : i;
+        for (int i = n - 1; i > 0; --i)
+            victims_[i] = better_victim(victims_[2 * i], victims_[2 * i + 1]);
+    }
+
+    void refresh_victim(int slot) {
+        if (victims_.empty()) return;
+        int i = capacity() + slot;
+        victims_[i] = slots_[slot].pinned ? -1 : slot;
+        while (i > 1) {
+            i /= 2;
+            int best = better_victim(victims_[2 * i], victims_[2 * i + 1]);
+            if (best == victims_[i] && best != slot) break;
+            victims_[i] = best;
+        }
+    }
+
     void maybe_decay_freq() {
         const uint64_t period = TierLfuAgedLruPolicy::decay_period(static_cast<int>(slots_.size()));
         if ((tick_ % period) == 0u) {
             for (auto& entry : slots_) {
                 entry.freq >>= 1;
             }
+            rebuild_victims();
             ++lfu_decays_;
         }
     }
@@ -381,8 +424,10 @@ public:
         }
     };
 
-    void init(int num_slots, int experts_per_layer = 256) {
+    void init(int num_slots, int experts_per_layer = 256, bool index_victims = false) {
         slots_.assign(static_cast<size_t>(std::max(1, num_slots)), SlotEntry{});
+        victims_.resize(index_victims ? slots_.size() * 2 : 0);
+        rebuild_victims();
         key_to_slot_.clear();
         key_to_slot_.reserve(slots_.size() * 2u);
         experts_per_layer_ = std::max(1, experts_per_layer);
@@ -425,6 +470,7 @@ public:
             entry.last_used = 0;
             entry.freq = 0;
             entry.pinned = false;
+            refresh_victim(s);
         }
     }
 
@@ -442,6 +488,7 @@ public:
                 old_entry.last_used = 0;
                 old_entry.freq = 0;
                 old_entry.pinned = false;
+                refresh_victim(it->second);
                 key_to_slot_.erase(it);
             }
             const int s = start_slot + e;
@@ -450,6 +497,7 @@ public:
             entry.last_used = ++tick_;
             entry.freq = 1u;
             entry.pinned = false;
+            refresh_victim(s);
             key_to_slot_[key] = s;
         }
     }
@@ -469,12 +517,6 @@ public:
         std::vector<int> pinned_slots;
         pinned_slots.reserve(static_cast<size_t>(count));
 
-        auto release_all = [&]() {
-            for (int s : pinned_slots) {
-                slots_[static_cast<size_t>(s)].pinned = false;
-            }
-        };
-
         try {
             for (int i = 0; i < count; ++i) {
                 const int key = make_key(layer_id, unique_experts[i]);
@@ -487,6 +529,7 @@ public:
                     if (!entry.pinned) {
                         entry.pinned = true;
                         pinned_slots.push_back(s);
+                        refresh_victim(s);
                     }
                     out_slots[static_cast<size_t>(i)] = s;
                     ++hits_;
@@ -496,7 +539,7 @@ public:
 
             for (int i = 0; i < count; ++i) {
                 if (out_slots[static_cast<size_t>(i)] >= 0) continue;
-                const int victim = expert_victim(
+                const int victim = !victims_.empty() ? victims_[1] : expert_victim(
                     cap,
                     [&](int s) {
                         const auto& c = slots_[static_cast<size_t>(s)];
@@ -521,11 +564,12 @@ public:
                 entry.freq = 0;
                 entry.pinned = true;
                 pinned_slots.push_back(victim);
+                refresh_victim(victim);
                 out_slots[static_cast<size_t>(i)] = victim;
                 out_misses.emplace_back(unique_experts[i], victim);
             }
         } catch (...) {
-            release_all();
+            unpin_slots(pinned_slots);
             throw;
         }
     }
@@ -550,9 +594,11 @@ public:
             [&]() {
                 entry.last_used = 0;
                 entry.freq = 0;
+                if (!entry.pinned) refresh_victim(slot);
             });
         entry.last_used = ++tick_;
         entry.freq = 1u;
+        if (!entry.pinned) refresh_victim(slot);
         key_to_slot_[key] = slot;
         ++misses_;
         maybe_decay_freq();
@@ -563,6 +609,7 @@ public:
         for (int s : slot_ids) {
             if (s >= 0 && s < cap) {
                 slots_[static_cast<size_t>(s)].pinned = false;
+                refresh_victim(s);
             }
         }
     }
