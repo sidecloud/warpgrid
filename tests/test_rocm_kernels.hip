@@ -5173,6 +5173,43 @@ static void test_gfx1100_verify_projections() {
     check_true("gfx1100_verify_bf16_projections_exact", ok);
 }
 
+static void test_gfx1100_verify_router() {
+    constexpr int D = 2048, E = 256, K = 8;
+    using B = __hip_bfloat16;
+    PrefillBuffers b;
+    std::mt19937 rng(185);
+    auto bf = [&](int count) {
+        std::vector<B> values(count);
+        for (auto& v : values) v = h_f2bf((int(rng() % 4097) - 2048) / 4096.f);
+        return b.upload(values);
+    };
+    auto *x = bf(3 * D), *w = bf(E * D), *logits = b.alloc<B>(3 * E);
+    auto* ids = b.alloc<int32_t>(3 * K);
+    auto* weights = b.alloc<float>(3 * K);
+    bool ok = true;
+    for (bool tied : {false, true}) {
+        if (tied) CHECK_HIP(hipMemset(x, 0, 3 * D * sizeof(B)));
+        for (bool norm : {false, true}) {
+            for (int t : {2, 3}) {
+                for (int r = 0; r < t; ++r)
+                    ink::launch_qwen4_bf16_gemv(x + r * D, w, logits + r * E, E, D, nullptr);
+                ink::launch_qwen4_moe_router(logits, ids, weights, t, E, K, norm, nullptr);
+                const auto ref_logits = b.read(reinterpret_cast<uint16_t*>(logits), t * E);
+                const auto ref_ids = b.read(ids, t * K);
+                const auto ref_weights = b.read(weights, t * K);
+                CHECK_HIP(hipMemset(logits, 0xff, t * E * sizeof(B)));
+                CHECK_HIP(hipMemset(ids, 0xff, t * K * sizeof(int32_t)));
+                CHECK_HIP(hipMemset(weights, 0xff, t * K * sizeof(float)));
+                ink::launch_qwen4_verify_route_gfx1100(x, w, logits, ids, weights, t, norm, nullptr);
+                ok &= ref_logits == b.read(reinterpret_cast<uint16_t*>(logits), t * E);
+                ok &= ref_ids == b.read(ids, t * K);
+                ok &= ref_weights == b.read(weights, t * K);
+            }
+        }
+    }
+    check_true("gfx1100_verify_router_exact", ok);
+}
+
 static void test_gfx1100_decode_experts() {
     constexpr size_t weights = 256 * 16, scales = 9 * 16, span = weights + scales;
     constexpr size_t stride = 3 * span + 16;
@@ -5449,6 +5486,7 @@ int main() {
         test_gfx1100_moe_decode(2, "gfx1100_nvfp4_moe_verify_two_exact");
         test_gfx1100_moe_decode(3, "gfx1100_nvfp4_moe_verify_three_exact");
         test_gfx1100_verify_projections();
+        test_gfx1100_verify_router();
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
         test_gfx1100_decode_attention();

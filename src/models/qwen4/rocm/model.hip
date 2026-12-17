@@ -3340,16 +3340,21 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         run_hc_pre(lw.mlp_hc, true, true);
 
         mark_start();
-        if (mtp_verify) {
-            for (int row = 0; row < T; ++row)
-                gemm_bf16(1, E, D, d_mixed + row * D, lw.moe_gate, d_router_logits + row * E);
-        } else {
-            gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
-        }
         const bool mapped = lw.moe_cold && d_mapped_route &&
                             (mtp_verify || (T == 1 && !save_verify_snaps && !df2.loaded));
         auto* route_ids = mapped ? d_mapped_route : d_topk_ids;
-        launch_qwen4_moe_router(d_router_logits, route_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+        if (fast_verify) {
+            launch_qwen4_verify_route_gfx1100(d_mixed, lw.moe_gate, d_router_logits, route_ids,
+                                              d_topk_weights, T, cfg.norm_topk_prob, stream);
+        } else {
+            if (mtp_verify) {
+                for (int row = 0; row < T; ++row)
+                    gemm_bf16(1, E, D, d_mixed + row * D, lw.moe_gate, d_router_logits + row * E);
+            } else {
+                gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+            }
+            launch_qwen4_moe_router(d_router_logits, route_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+        }
         if (lw.moe_cold) {
             auto* pool_ids = mapped ? d_mapped_route : d_topk_pool_ids;
             stage_cold_moe(lw, l, T, route_ids, pool_ids);

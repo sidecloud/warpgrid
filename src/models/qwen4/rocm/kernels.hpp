@@ -570,6 +570,8 @@ void launch_qwen4_verify_inputs_gfx1100(const __hip_bfloat16* x, const __hip_bfl
     int rows, bool linear, hipStream_t stream);
 void launch_qwen4_verify_output_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
     __hip_bfloat16* y, int rows, hipStream_t stream);
+void launch_qwen4_verify_route_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
+    __hip_bfloat16* logits, int32_t* ids, float* weights, int rows, bool normalize, hipStream_t stream);
 
 void launch_qwen4_bf16_gemv_4way(
     const __hip_bfloat16* x,
