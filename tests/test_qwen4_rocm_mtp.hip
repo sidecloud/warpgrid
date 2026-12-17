@@ -2,6 +2,7 @@
 // Compare every accepted greedy token and its entire BF16 logit row.
 // Exclude validation copies and include rollback/commit in the timings.
 #include "models/qwen4/rocm/model.hpp"
+#include "models/qwen4/rocm/mtp_bench.hpp"
 #include "tokenizer.hpp"
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -148,6 +150,31 @@ struct Boundary {
 };
 
 template<class Restore>
+bool check_bench(Model& m, int n, Restore restore, const Result& ref) {
+    // Exercise the two CLI modes against the independent single-token run.
+    // The last prefix has exactly 'steps' free positions in the context.
+    const int saved_k = m.draft_k;
+    bool ok = true;
+    for (int k : {1, 2}) {
+        m.draft_k = k;
+        for (auto [budget, stop] : {std::pair{steps + 1, steps + 1}, {1, steps}, {steps, 1}}) {
+            std::vector<int32_t> emitted;
+            auto stats = ink::bench_qwen4_mtp(m, restore(k), n, budget, [&](int32_t token) {
+                emitted.push_back(token);
+                return int(emitted.size()) < stop;
+            });
+            const int expected = std::min({budget, stop, steps});
+            ok &= int(emitted.size()) == expected &&
+                  std::equal(emitted.begin(), emitted.end(), ref.tokens.begin());
+            ok &= (budget == 1 ? stats.steps == 0 : stats.steps > 0 && stats.drafted >= k);
+        }
+    }
+    m.draft_k = saved_k;
+    std::printf("MTP benchmark token limits and early stop %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+template<class Restore>
 bool check(Model& m, int n, Restore restore, int repeats, bool paired) {
     const bool fast = m.mtp.fast_verify;
     if (paired && !fast) throw std::runtime_error("Paired test requires fast MTP verification");
@@ -167,6 +194,7 @@ bool check(Model& m, int n, Restore restore, int repeats, bool paired) {
             m.mtp.fast_verify = fast;
         }
     }
+    if (n + steps == m.max_seq_len) ok &= check_bench(m, n, restore, ref);
     return ok;
 }
 std::vector<int32_t> message(const ink::Tokenizer& tok, const char* text) {

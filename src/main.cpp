@@ -4,6 +4,7 @@
 #include "models/qwen4/metal/model.hpp"
 #elif defined(WARPGRID_ROCM)
 #include "models/qwen4/rocm/model.hpp"
+#include "models/qwen4/rocm/mtp_bench.hpp"
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
@@ -1869,15 +1870,29 @@ int main(int argc, char** argv) {
                     int dec_done = 0;
                     int max_dec = std::min(bench_tokens, qmodel.max_seq_len - pos);
                     int32_t next_tok = prefill_argmax >= 0 ? prefill_argmax : 0;
-                    for (int step = 0; step < max_dec; ++step) {
-                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
-                        ++dec_done;
+#if defined(WARPGRID_ROCM)
+                    ink::Qwen4MtpBenchStats mtp_stats;
+                    if (qmodel.mtp.enabled) {
+                        mtp_stats = ink::bench_qwen4_mtp(qmodel, next_tok, pos, max_dec, [&](int32_t) {
+                            ++dec_done;
+                            return true;
+                        });
+                    } else
+#endif
+                    {
+                        for (int step = 0; step < max_dec; ++step) {
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                            ++dec_done;
+                        }
                     }
                     auto td1 = std::chrono::steady_clock::now();
                     if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
                     double ds = std::chrono::duration<double>(td1 - td0).count();
                     printf("Decode %d tokens: %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
                            dec_done, ds, dec_done / ds, (ds * 1000.0) / dec_done);
+#if defined(WARPGRID_ROCM)
+                    mtp_stats.print(qmodel.draft_k, ds);
+#endif
                 }
                 qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
@@ -2086,7 +2101,15 @@ int main(int argc, char** argv) {
                 if ((qmodel.df2.loaded || qmodel.spec_ngram) && qmodel.draft_k > 0) {
                     const bool is_ngram_only = !qmodel.df2.loaded;
 #elif defined(WARPGRID_ROCM)
-                if ((qmodel.df2.loaded || qmodel.mtp.enabled) && qmodel.draft_k > 0) {
+                ink::Qwen4MtpBenchStats mtp_stats;
+                if (qmodel.mtp.enabled) {
+                    if (!tok.is_stop_token(next_tok) && bench_tokens > 1) {
+                        mtp_stats = ink::bench_qwen4_mtp(qmodel, next_tok, pos, bench_tokens - 1, [&](int32_t id) {
+                            gen.push_back(id);
+                            return !tok.is_stop_token(id);
+                        });
+                    }
+                } else if (qmodel.df2.loaded && qmodel.draft_k > 0) {
 #else
                 if (qmodel.df2.loaded && qmodel.draft_k > 0) {
                     const bool is_ngram_only = false;
@@ -2097,17 +2120,6 @@ int main(int argc, char** argv) {
                     while ((int)gen.size() < bench_tokens) {
                         if (tok.is_stop_token(next_tok)) break;
                         int cur_k = std::min(k, bench_tokens - (int)gen.size());
-#if defined(WARPGRID_ROCM)
-                        if (qmodel.mtp.enabled) {
-                            if (pos >= qmodel.max_seq_len) break;
-                            cur_k = std::min({cur_k, qmodel.max_seq_len - pos - 1,
-                                              bench_tokens - (int)gen.size() - 1});
-                            if (cur_k == 0) {
-                                gen.push_back(qmodel.forward_and_greedy(&next_tok, 1, pos));
-                                break;
-                            }
-                        }
-#endif
                         if (cur_k <= 0) break;
                         auto s0 = std::chrono::steady_clock::now();
                         int n_draft = cur_k;
@@ -2213,6 +2225,9 @@ int main(int argc, char** argv) {
                     printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
                            dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
                 }
+#if defined(WARPGRID_ROCM)
+                mtp_stats.print(qmodel.draft_k, dec_s);
+#endif
 #if defined(WARPGRID_METAL)
                 if (qmodel.ngram_drafter_active() && (spec_steps > 0 || ngram_plain_steps > 0)) {
                     const int steps = spec_steps + ngram_plain_steps;
@@ -2225,7 +2240,7 @@ int main(int argc, char** argv) {
                 if (spec_steps > 0) {
                     printf("%s: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
 #if defined(WARPGRID_ROCM)
-                           qmodel.df2.loaded ? "DFlash2" : "MTP",
+                           "DFlash2",
 #else
                            qmodel.df2.loaded ? "DFlash2" : "NgramSpec",
 #endif
