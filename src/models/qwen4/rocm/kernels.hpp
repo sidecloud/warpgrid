@@ -350,6 +350,7 @@ void launch_qwen4_moe_nvfp4(
     int e_start = 0, int e_count = 256);
 
 // Grouped NVFP4 MoE for prefill (T >= 16): sorts tokens by expert and reuses expert weights across tiles
+// For cold pools, active_experts is the number of distinct valid routed slots.
 void launch_qwen4_moe_nvfp4_prefill(
     const __hip_bfloat16* x,
     const int32_t* topk_ids, const float* topk_weights,
@@ -367,7 +368,7 @@ void launch_qwen4_moe_nvfp4_prefill(
     __hip_bfloat16* out,
     int T, int E, int D, int inter, int K, hipStream_t stream,
     int e_start = 0, int e_count = -1,
-    int32_t* d_tile_buf = nullptr);
+    int32_t* d_tile_buf = nullptr, int active_experts = 0);
 
 // Pre-swizzle NVFP4 weights & scales into 100%-coalesced wave64 16x16x32 MFMA layout
 void launch_qwen4_swizzle_nvfp4_mfma(

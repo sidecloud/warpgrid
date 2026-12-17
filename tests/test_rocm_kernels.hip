@@ -5041,16 +5041,17 @@ static void check_prefill_variants(const char* option, const char* name, Run run
     check_true(name, !ref.empty() && got == ref);
 }
 
-static void test_gfx1100_moe_prefill() {
-    // Real Qwen4 K and N, holes in the pool, expert loads of 1,15,17,32,65.
-    constexpr int T = 65, K = 2, TK = T * K, D = 2048, I = 512, E = 11;
+template<int D, int I, int E>
+static void test_gfx1100_moe_prefill(const char* name, int active_experts) {
+    // Holes in the pool, expert loads of 1,15,17,32,65, including the last slot.
+    constexpr int T = 65, K = 2, TK = T * K;
     PrefillBuffers b;
     std::mt19937 rng(145);
     std::vector<int32_t> ids(TK);
     std::vector<__hip_bfloat16> x(T * D);
     for (int t = 0; t < T; ++t) {
-        ids[2*t] = 9;
-        ids[2*t+1] = t < 17 ? 2 : t == 17 ? 5 : t < 33 ? 6 : 10;
+        ids[2*t] = E - 2;
+        ids[2*t+1] = t < 17 ? 2 : t == 17 ? E/2 : t < 33 ? E/2 + 1 : E - 1;
     }
     for (auto& value : x) value = h_f2bf((int(rng() % 257) - 128) / 256.f);
     auto bytes = [&](int n, int range) {
@@ -5069,12 +5070,21 @@ static void test_gfx1100_moe_prefill() {
     auto* tiles = b.alloc<int>(1 + 3 * ((TK+15)/16 + E));
     auto *xs = b.alloc<__hip_bfloat16>(TK*D), *act = b.alloc<__hip_bfloat16>(TK*I);
     auto *down = b.alloc<__hip_bfloat16>(TK*D), *out = b.alloc<__hip_bfloat16>(T*D);
-    check_prefill_variants("WARPGRID_Q4_WMMA_FAST", "gfx1100_nvfp4_prefill_bm32_exact", [&](int fill) {
+    check_prefill_variants("WARPGRID_Q4_WMMA_FAST", name, [&](int fill) {
         CHECK_HIP(hipMemset(act, fill, TK*I*2));
         CHECK_HIP(hipMemset(down, fill, TK*D*2));
         ink::launch_qwen4_moe_nvfp4_prefill(dx, dids, weights, wg, sg, gs, wu, su, gs, wd, sd, gs,
-            counts, off, cur, sorted, inv, xs, act, down, out, T, E, D, I, K, nullptr, 0, E, tiles);
+            counts, off, cur, sorted, inv, xs, act, down, out, T, E, D, I, K, nullptr, 0, E, tiles, active_experts);
         CHECK_HIP(hipDeviceSynchronize());
+        const auto offsets = b.read(off, E + 1);
+        const auto ends = b.read(cur, E);
+        std::vector<int> expected(E + 1);
+        for (int e : ids) ++expected[e + 1];
+        for (int e = 0; e < E; ++e) {
+            expected[e + 1] += expected[e];
+            if (ends[e] != expected[e + 1]) return std::vector<uint16_t>{};
+        }
+        if (offsets != expected) return std::vector<uint16_t>{};
         // The scatter uses atomics. Compare in original token/expert order.
         const auto index = b.read(inv, TK);
         auto result = b.read(reinterpret_cast<uint16_t*>(out), T*D);
@@ -5481,7 +5491,8 @@ int main() {
     test_wave4_fused_kernels();
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
-        test_gfx1100_moe_prefill();
+        test_gfx1100_moe_prefill<2048, 512, 11>("gfx1100_nvfp4_prefill_bm32_exact", 0);
+        test_gfx1100_moe_prefill<128, 128, 3329>("gfx1100_nvfp4_prefill_sparse_pool_exact", 5);
         test_gfx1100_moe_decode(1, "gfx1100_nvfp4_moe_decode_exact");
         test_gfx1100_moe_decode(2, "gfx1100_nvfp4_moe_verify_two_exact");
         test_gfx1100_moe_decode(3, "gfx1100_nvfp4_moe_verify_three_exact");

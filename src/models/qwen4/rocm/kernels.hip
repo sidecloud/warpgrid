@@ -6286,15 +6286,25 @@ void launch_qwen4_moe_nvfp4_prefill(
     int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
     __hip_bfloat16* d_x_sorted, __hip_bfloat16* act_buf, __hip_bfloat16* d_down_sorted,
     __hip_bfloat16* out, int T, int E, int D, int inter, int K, hipStream_t stream,
-    int e_start, int e_count, int32_t* d_tile_buf) {
+    int e_start, int e_count, int32_t* d_tile_buf, int active_experts) {
     if (T <= 0) return;
     if (e_count < 0) e_count = E;
     int TK = T * K;
+    const bool packed = d_tile_buf && D % 128 == 0 && inter % 128 == 0 &&
+                        q4_gfx1100_enabled("WARPGRID_Q4_WMMA_FAST") && !q4_rocm_force_scalar_moe();
+    const bool cold_plan = packed && active_experts > 0 && q4_host_is_gfx1100();
+    const int bm = packed ? 32 : 16;
+    const int max_tiles = (TK + bm - 1) / bm + e_count;
     (void)hipMemsetAsync(d_exp_counts, 0, sizeof(int32_t) * e_count, stream);
     hipLaunchKernelGGL(qwen4_moe_count_experts_kernel, dim3((TK + 255) / 256), dim3(256), 0, stream,
                        topk_ids, TK, e_start, e_count, d_exp_counts);
-    hipLaunchKernelGGL(qwen4_moe_prefix_sum_kernel, dim3(1), dim3(1), 0, stream,
-                       d_exp_counts, d_exp_offsets, d_exp_cursors, e_count);
+    if (cold_plan) {
+        hipLaunchKernelGGL(qwen4_moe_plan_gfx1100_kernel, dim3(1), dim3(256), 0, stream,
+                           d_exp_counts, d_exp_offsets, d_exp_cursors, e_count, d_tile_buf, max_tiles);
+    } else {
+        hipLaunchKernelGGL(qwen4_moe_prefix_sum_kernel, dim3(1), dim3(1), 0, stream,
+                           d_exp_counts, d_exp_offsets, d_exp_cursors, e_count);
+    }
     hipLaunchKernelGGL(qwen4_moe_scatter_route_kernel, dim3((TK + 255) / 256), dim3(256), 0, stream,
                        topk_ids, TK, e_start, e_count, d_exp_cursors, d_sorted_tk, d_tk_to_sorted);
     hipLaunchKernelGGL(qwen4_moe_gather_x_kernel, dim3(TK), dim3(256), 0, stream,
@@ -6331,26 +6341,27 @@ void launch_qwen4_moe_nvfp4_prefill(
                            act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
     } else if (d_tile_buf && q4_host_is_gfx11_wmma() && !q4_rocm_force_scalar_moe() && (D & 15) == 0 && (inter & 15) == 0) {
         // RDNA3/4 wave32 WMMA path: gate+up and down via WMMA 16x16x16, NW=8 waves/block.
-        const bool packed = D % 128 == 0 && inter % 128 == 0 && q4_gfx1100_enabled("WARPGRID_Q4_WMMA_FAST");
         constexpr int kNW = 8;
-        const int bm = packed ? 32 : 16;
-        const int max_tiles = (TK + bm - 1) / bm + e_count;
         int32_t* d_num_tiles = d_tile_buf;
         int32_t* tile_expert = d_tile_buf + 1;
         int32_t* tile_m_off  = d_tile_buf + 1 + max_tiles;
         int32_t* tile_m_len  = d_tile_buf + 1 + 2 * max_tiles;
-        hipLaunchKernelGGL(qwen4_moe_build_tiles_kernel, dim3(1), dim3(1), 0, stream,
-                           d_exp_offsets, e_count, bm, d_num_tiles, tile_expert, tile_m_off, tile_m_len);
+        if (!cold_plan)
+            hipLaunchKernelGGL(qwen4_moe_build_tiles_kernel, dim3(1), dim3(1), 0, stream,
+                               d_exp_offsets, e_count, bm, d_num_tiles, tile_expert, tile_m_off, tile_m_len);
         if (packed) {
+            // Each nonempty slot can add at most one partial tile. Keep the
+            // full buffer stride so high slot IDs and scratch sizing are unchanged.
+            const int grid_y = cold_plan ? (TK + bm - 1) / bm + active_experts - 1 : max_tiles;
             const Q4WmmaWeights gate{w_gate, w_gate_sc, w_gate_gs};
             const Q4WmmaWeights up{w_up, w_up_sc, w_up_gs};
             const Q4WmmaWeights down{w_down, w_down_sc, w_down_gs};
             hipLaunchKernelGGL(qwen4_moe_packed_wmma_gfx1100_kernel<true>,
-                               dim3(inter / 128, max_tiles), dim3(256), 0, stream,
+                               dim3(inter / 128, grid_y), dim3(256), 0, stream,
                                d_x_sorted, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
                                gate, up, act_buf, D, inter);
             hipLaunchKernelGGL(qwen4_moe_packed_wmma_gfx1100_kernel<false>,
-                               dim3(D / 128, max_tiles), dim3(256), 0, stream,
+                               dim3(D / 128, grid_y), dim3(256), 0, stream,
                                act_buf, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
                                down, Q4WmmaWeights{}, d_down_sorted, inter, D);
         } else {

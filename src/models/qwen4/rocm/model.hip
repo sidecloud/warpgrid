@@ -3420,7 +3420,8 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                     d_moe_sorted_tk, d_moe_tk_to_sorted,
                     d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                    d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                    d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf,
+                    static_cast<int>(cold_unique.size()));
             } else {
                 // Small-batch fallback: plain per-token kernel against the pool.
                 launch_qwen4_moe_nvfp4(
@@ -4877,7 +4878,8 @@ void Qwen4Model::forward_batch_hidden_gpu(
                         d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                         d_moe_sorted_tk, d_moe_tk_to_sorted,
                         d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf,
+                        static_cast<int>(cold_unique.size()));
                 } else {
                     launch_qwen4_moe_nvfp4(
                         d_mixed, d_topk_pool_ids, d_topk_weights,

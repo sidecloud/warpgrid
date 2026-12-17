@@ -306,6 +306,53 @@ __global__ void qwen4_moe_nvfp4_down_grouped_wmma_gfx11_kernel(
 #endif
 }
 
+// The cold pool can be much larger than the set of experts in one layer.
+// Scan contiguous ranges in parallel, then emit BM32 tiles in physical slot
+// order. The scatter still uses the full slot domain, including empty slots.
+__global__ void qwen4_moe_plan_gfx1100_kernel(
+    const int32_t* __restrict__ counts, int32_t* __restrict__ offsets,
+    int32_t* __restrict__ cursors, int slots, int32_t* __restrict__ tile_buf, int stride) {
+    constexpr int BM = 32;
+    __shared__ int2 prefix[256];
+    const int tid = threadIdx.x;
+    const int chunk = (slots + 255) / 256;
+    const int begin = tid * chunk, end = q4_min(begin + chunk, slots);
+    int2 sum = {0, 0};
+    for (int e = begin; e < end; ++e) {
+        const int n = counts[e];
+        sum.x += n;
+        sum.y += (n + BM - 1) / BM;
+    }
+    prefix[tid] = sum;
+    __syncthreads();
+    for (int gap = 1; gap < 256; gap *= 2) {
+        if (tid >= gap) {
+            const int2 prev = prefix[tid - gap];
+            sum.x += prev.x;
+            sum.y += prev.y;
+        }
+        __syncthreads();
+        prefix[tid] = sum;
+        __syncthreads();
+    }
+    if (tid == 255) {
+        offsets[slots] = sum.x;
+        tile_buf[0] = sum.y;
+    }
+    const int2 base = tid ? prefix[tid - 1] : int2{0, 0};
+    int row = base.x, tile = base.y;
+    for (int e = begin; e < end; ++e) {
+        const int n = counts[e];
+        offsets[e] = cursors[e] = row;
+        for (int m = 0; m < n; m += BM, ++tile) {
+            tile_buf[1 + tile] = e;
+            tile_buf[1 + stride + tile] = row + m;
+            tile_buf[1 + 2 * stride + tile] = q4_min(BM, n - m);
+        }
+        row += n;
+    }
+}
+
 struct Q4WmmaWeights {
     const uint8_t* packed;
     const uint8_t* scales;
