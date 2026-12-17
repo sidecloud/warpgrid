@@ -7,6 +7,10 @@ path stays unchanged. Set `WARPGRID_Q4_MTP=1` for a single-slot ROCm
 length in this mode is one. Use `--draft-k 2` to evaluate a second,
 recursive prediction. DFlash2 and native MTP are mutually exclusive.
 
+See the [expert cache trials](QWEN4_ROCM_EXPERT_GATHER.md#rx-7900-xt-trials)
+for the latest measurements with shared BF16 weights, including the
+effect of increasing `WARPGRID_Q4_COLD_POOL` at 8K, 256K and 512K.
+
 ## Reproduce
 
 Run inside the ROCm development environment with only the intended gfx1100
@@ -85,7 +89,7 @@ memory once per layer. The first query owns the group that straddles the
 prefix boundary. Newly appended rows stay intact in device memory. The
 ordered attention reduction runs separately for each query.
 
-## Paired RX 7900 XT trial
+## Paired RX 7900 XT trial before expert cache indexing
 
 Each row uses the same loaded checkpoint, prefix and expert pool. Values
 are warm decode tokens per second for 128 outputs on ROCm 10.2.0, with
