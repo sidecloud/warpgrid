@@ -1,0 +1,97 @@
+// Included by kernels.hip inside namespace ink. Only called for the
+// gfx1100 Qwen4-35B-A3B target with two or three verification rows.
+namespace gfx1100_verify {
+using B = __hip_bfloat16;
+
+// The four projections already have a stacked copy for prefill. Read each
+// weight once for all rows, then split the stores. Keep the dot8 grouping
+// and the wave reduction of the ordinary single-token four-way kernel.
+template<int Rows, bool Linear>
+__global__ void inputs(const B* __restrict__ x, const B* __restrict__ w,
+                       B* y0, B* y1, B* y2, B* y3) {
+    constexpr int N0 = 8192, N1 = Linear ? 4096 : 512;
+    constexpr int N2 = Linear ? 32 : 512, N3 = Linear ? 32 : 640;
+    constexpr int stride = 2048 / 8;
+    const int d = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const auto* a = reinterpret_cast<const uint4*>(x);
+    const auto* b = reinterpret_cast<const uint4*>(w) + d * stride;
+    float sum[Rows]{};
+    #pragma unroll
+    for (int i = 0; i < stride; i += 32) {
+        const uint4 weight = b[i + lane];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r)
+            sum[r] += q4_dot8_u4(a[r * stride + i + lane], weight);
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const float value = q4_warp_sum(sum[r]);
+        if (lane == 0) {
+            const B result = __float2bfloat16(value);
+            if (d < N0) y0[r * N0 + d] = result;
+            else if (d < N0 + N1) y1[r * N1 + d - N0] = result;
+            else if (d < N0 + N1 + N2) y2[r * N2 + d - N0 - N1] = result;
+            else y3[r * N3 + d - N0 - N1 - N2] = result;
+        }
+    }
+}
+
+__device__ __forceinline__ q4_f32x2_t pair(uint32_t v) {
+    return q4_f32x2_t{__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)};
+}
+
+// In contrast to the input dot8, the BF16 output projection keeps even
+// and odd elements in separate FP32 accumulators until the last iteration.
+template<int Rows>
+__global__ void output(const B* __restrict__ x, const B* __restrict__ w, B* __restrict__ y) {
+    constexpr int stride = 4096 / 8;
+    const int d = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const auto* a = reinterpret_cast<const uint4*>(x);
+    const auto* b = reinterpret_cast<const uint4*>(w) + d * stride;
+    q4_f32x2_t sum[Rows]{};
+    #pragma unroll 2
+    for (int i = 0; i < stride; i += 32) {
+        const uint4 weight = b[i + lane];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const uint4 v = a[r * stride + i + lane];
+            sum[r] += pair(weight.x) * pair(v.x);
+            sum[r] += pair(weight.y) * pair(v.y);
+            sum[r] += pair(weight.z) * pair(v.z);
+            sum[r] += pair(weight.w) * pair(v.w);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const float value = q4_warp_sum(sum[r][0] + sum[r][1]);
+        if (lane == 0) y[r * 2048 + d] = __float2bfloat16(value);
+    }
+}
+} // namespace gfx1100_verify
+
+void launch_qwen4_verify_inputs_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
+    __hip_bfloat16* y0, __hip_bfloat16* y1, __hip_bfloat16* y2, __hip_bfloat16* y3,
+    int rows, bool linear, hipStream_t stream) {
+    auto launch = [&]<int Rows>() {
+        if (linear)
+            hipLaunchKernelGGL((gfx1100_verify::inputs<Rows, true>), dim3(12352 / 8), dim3(256), 0, stream,
+                               x, w, y0, y1, y2, y3);
+        else
+            hipLaunchKernelGGL((gfx1100_verify::inputs<Rows, false>), dim3(9856 / 8), dim3(256), 0, stream,
+                               x, w, y0, y1, y2, y3);
+    };
+    if (rows == 2) launch.template operator()<2>();
+    else if (rows == 3) launch.template operator()<3>();
+    else throw std::invalid_argument("Expected two or three MTP verification rows");
+}
+
+void launch_qwen4_verify_output_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
+    __hip_bfloat16* y, int rows, hipStream_t stream) {
+    if (rows == 2)
+        hipLaunchKernelGGL((gfx1100_verify::output<2>), dim3(2048 / 8), dim3(256), 0, stream, x, w, y);
+    else if (rows == 3)
+        hipLaunchKernelGGL((gfx1100_verify::output<3>), dim3(2048 / 8), dim3(256), 0, stream, x, w, y);
+    else throw std::invalid_argument("Expected two or three MTP verification rows");
+}

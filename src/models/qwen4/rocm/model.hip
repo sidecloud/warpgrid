@@ -2939,6 +2939,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     // each history upload after the previous attention has finished reading
     // it, overlapping the following MoE and linear layers. Join before QK prep.
     const bool mtp_verify = mtp.enabled && save_verify_snaps;
+    const bool fast_verify = mtp_verify && mtp.fast_verify;
     const bool decode = (count == 1 && !save_verify_snaps && !df2.loaded) || mtp_verify;
     const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0 && !mtp_verify;
     const bool gather_history = kv_gather && decode && first_pos >= cfg.indexer_budget;
@@ -3101,7 +3102,17 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
 
         if (lw.is_linear) {
             mark_start();
-            if (T <= 4 && !fast_fp8 && (D % 8) == 0) {
+            // Verification needs these inputs again only on rejection.
+            // Write the per-layer replay buffers directly, avoiding three
+            // device copies per layer while preserving the pre-step SSM.
+            const bool direct = fast_verify && lw.lin_in_proj_qkvzab;
+            auto* a = direct ? sl.verify_lin_a[lw.linear_idx] : d_lin_a;
+            auto* b = direct ? sl.verify_lin_b[lw.linear_idx] : d_lin_b;
+            auto* conv = direct ? sl.verify_lin_qkv_conv[lw.linear_idx] : d_lin_qkv_conv;
+            if (direct) {
+                launch_qwen4_verify_inputs_gfx1100(d_mixed, lw.lin_in_proj_qkvzab,
+                    d_lin_qkv, d_lin_z, a, b, T, true, stream);
+            } else if (T <= 4 && !fast_fp8 && (D % 8) == 0) {
                 launch_qwen4_bf16_gemv_4way(
                     d_mixed,
                     lw.lin_in_proj_qkv, lin_conv_dim, d_lin_qkv,
@@ -3133,7 +3144,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
 
             mark_start();
             launch_qwen4_causal_conv1d_silu(
-                d_lin_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], d_lin_qkv_conv,
+                d_lin_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], conv,
                 T, lin_conv_dim, cfg.linear_conv_kernel_dim, stream,
                 save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr);
             bool use_sig = (cfg.output_gate_type == "sigmoid");
@@ -3213,7 +3224,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                         rem * H, HD, cfg.rms_norm_eps, use_sig, stream);
                 }
             } else {
-                if (save_verify_snaps && !sl.verify_lin_qkv_conv.empty() && T <= 8) {
+                if (save_verify_snaps && !direct && !sl.verify_lin_qkv_conv.empty() && T <= 8) {
                     Q4_HIP_CHECK(hipMemcpyAsync(sl.verify_lin_qkv_conv[lw.linear_idx], d_lin_qkv_conv,
                                                 sizeof(__hip_bfloat16) * (size_t)T * lin_conv_dim, hipMemcpyDeviceToDevice, stream));
                     Q4_HIP_CHECK(hipMemcpyAsync(sl.verify_lin_a[lw.linear_idx], d_lin_a,
@@ -3222,7 +3233,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                                                 sizeof(__hip_bfloat16) * (size_t)T * lin_vh_loc, hipMemcpyDeviceToDevice, stream));
                 }
                 launch_qwen4_gated_delta_rule(
-                    d_lin_qkv_conv, d_lin_a, d_lin_b, lw.lin_A_log, lw.lin_dt_bias,
+                    conv, a, b, lw.lin_A_log, lw.lin_dt_bias,
                     sl.lin_ssm_state[lw.linear_idx], d_lin_out,
                     T, lin_kh_loc, lin_vh_loc, cfg.linear_value_head_dim, stream,
                     save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr);
@@ -3233,11 +3244,17 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             sync_mark(prof.deltanet_ms, ev0, ev1);
 
             mark_start();
-            linear_proj(T, D, val_dim, d_lin_out, lw.lin_out_proj, lw.lin_out_fp4, d_sub_out);
+            if (fast_verify)
+                launch_qwen4_verify_output_gfx1100(d_lin_out, lw.lin_out_proj, d_sub_out, T, stream);
+            else
+                linear_proj(T, D, val_dim, d_lin_out, lw.lin_out_proj, lw.lin_out_fp4, d_sub_out);
             sync_mark(prof.lin_proj_ms, ev0, ev1);
         } else {
             mark_start();
-            if (T <= 4 && !fast_fp8 && (D % 8) == 0) {
+            if (fast_verify && lw.attn_qkvi_proj) {
+                launch_qwen4_verify_inputs_gfx1100(d_mixed, lw.attn_qkvi_proj,
+                    d_attn_qproj, d_attn_k, d_attn_v, d_idx_qk, T, false, stream);
+            } else if (T <= 4 && !fast_fp8 && (D % 8) == 0) {
                 launch_qwen4_bf16_gemv_4way(
                     d_mixed,
                     lw.attn_q_proj, q_dim * 2, d_attn_qproj,
@@ -3297,14 +3314,15 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 T, start_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
                 cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream,
                 save_verify_snaps ? sl.verify_qsa_tail_snaps[lw.full_idx] : nullptr);
-            // Each verification row must use the same causal prefix and
-            // reduction order as an ordinary single-token decode.
-            for (int row = 0; row < (mtp_verify ? T : 1); ++row) {
+            // Mapped verification can select all rows together and fetch
+            // shared groups once. Keep the single-query path as a control.
+            const bool serial = mtp_verify && !(fast_verify && gather_history && cfg.indexer_budget == 2048);
+            for (int row = 0; row < (serial ? T : 1); ++row) {
                 launch_qwen4_sparse_attn(
                     d_attn_q + row * q_dim, d_attn_gate + row * q_dim, kc, vc,
                     d_idx_q + row * cfg.indexer_n_heads * cfg.indexer_head_dim,
                     sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out + row * q_dim,
-                    mtp_verify ? 1 : T, start_pos + row, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    serial ? 1 : T, start_pos + row, q_heads_loc, kv_heads_loc, cfg.head_dim,
                     cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
                     stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr, decode_scratch);
             }
@@ -3312,7 +3330,10 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             sync_mark(prof.full_attn_ms, ev0, ev1);
 
             mark_start();
-            linear_proj(T, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
+            if (fast_verify)
+                launch_qwen4_verify_output_gfx1100(d_attn_out, lw.attn_o_proj, d_sub_out, T, stream);
+            else
+                linear_proj(T, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
             sync_mark(prof.full_proj_ms, ev0, ev1);
         }
 

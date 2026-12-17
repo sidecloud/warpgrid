@@ -105,7 +105,11 @@ void Qwen4Model::load_mtp(std::vector<uint8_t>& scratch) {
     mtp.last = alloc(HD);
     mtp.verified = alloc(3 * HD);
     Q4_HIP_CHECK(hipMemsetAsync(mtp.tail, 0, 4 * Index * sizeof(Bf16), stream));
-    fprintf(stderr, "[warpgrid-qwen4-rocm] Experimental native BF16 MTP, k=%d\n", draft_k);
+    const char* fast = std::getenv("WARPGRID_Q4_MTP_VERIFY_FAST");
+    mtp.fast_verify = (!fast || std::atoi(fast) != 0) && lin_conv_dim_loc == 8192 &&
+                      val_dim_loc == Q && lin_vh_loc == 32;
+    fprintf(stderr, "[warpgrid-qwen4-rocm] Experimental native BF16 MTP, k=%d fast_verify=%d\n",
+            draft_k, int(mtp.fast_verify));
 }
 
 // Pair the target's pre-mixer HC at i with the embedding of token i+1.

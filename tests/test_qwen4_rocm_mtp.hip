@@ -100,11 +100,11 @@ Result run(Model& m, int pos, int32_t token, int k, const Result* force = nullpt
         ++rounds;
     }
     std::printf("prompt=%d k=%d forced=%d first=%d misses=%llu tok/s=%.2f rounds=%d accept=%d/%d "
-                "draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f\n",
+                "draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f fast=%d\n",
                 prompt, k, int(force != nullptr), result.first,
                 static_cast<unsigned long long>(m.cold_lru.misses() - misses),
                 1000 * length / (draft_ms + verify_ms + commit_ms), rounds, accepted, drafted,
-                draft_ms / rounds, verify_ms / rounds, commit_ms / rounds);
+                draft_ms / rounds, verify_ms / rounds, commit_ms / rounds, int(k && m.mtp.fast_verify));
     for (auto x : result.logits)
         if ((x & 0x7f80) == 0x7f80) throw std::runtime_error("non-finite BF16 logit");
     return result;
@@ -148,7 +148,9 @@ struct Boundary {
 };
 
 template<class Restore>
-bool check(Model& m, int n, Restore restore, int repeats) {
+bool check(Model& m, int n, Restore restore, int repeats, bool paired) {
+    const bool fast = m.mtp.fast_verify;
+    if (paired && !fast) throw std::runtime_error("Paired test requires fast MTP verification");
     std::puts("warmup");
     auto ref = run(m, n, restore(0), 0);
     bool ok = compare(ref, run(m, n, restore(2), 2, &ref, 16), m.cfg.vocab_size);
@@ -156,7 +158,13 @@ bool check(Model& m, int n, Restore restore, int repeats) {
         std::printf("trial=%d\n", i + 1);
         for (int j = 0; j < 3; ++j) {
             const int k = (i + j) % 3;
-            ok &= compare(ref, run(m, n, restore(k), k), m.cfg.vocab_size);
+            // Alternate the two paths within each width to limit cache-order effects.
+            const int variants = paired && k ? 2 : 1;
+            for (int v = 0; v < variants; ++v) {
+                m.mtp.fast_verify = variants == 1 ? fast : bool((i + k + v) % 2);
+                ok &= compare(ref, run(m, n, restore(k), k), m.cfg.vocab_size);
+            }
+            m.mtp.fast_verify = fast;
         }
     }
     return ok;
@@ -194,10 +202,12 @@ bool arithmetic(Model& m, const ink::Tokenizer& tok) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool paired = argc >= 3 && std::strcmp(argv[argc - 1], "--compare") == 0;
+    if (paired) --argc;
     const bool full = argc >= 3 && std::strcmp(argv[argc - 1], "--long") == 0;
     if (full) --argc;
     if (argc < 2 || argc > 3) {
-        std::fprintf(stderr, "Usage: %s /path/to/qwen4-nvfp4 [prompt.int32] [--long]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s /path/to/qwen4-nvfp4 [prompt.int32] [--long] [--compare]\n", argv[0]);
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -240,7 +250,7 @@ int main(int argc, char** argv) {
         ok &= check(m, int(chat.size()), [&](int k) {
             m.mtp.enabled = k != 0;
             return prefill(m, chat, 0, int(chat.size()));
-        }, 3);
+        }, 3, paired);
     }
     int start = 0;
     for (int n : {8192, 262144, 524288}) {
@@ -251,7 +261,7 @@ int main(int argc, char** argv) {
         ok &= check(m, n, [&](int) {
             snap.restore(m);
             return token;
-        }, full ? 1 : 3);
+        }, full ? 1 : 3, paired);
         snap.restore(m);
         start = n;
     }

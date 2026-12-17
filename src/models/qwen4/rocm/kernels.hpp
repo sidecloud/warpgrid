@@ -234,7 +234,8 @@ struct Qwen4MappedKV {
 
 // Full Attention + QSA sparse attention + sigmoid(gate)
 // Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
-// With mapped history, only the new token must already be in the device stage.
+// With mapped history, the new rows must already be in the device stage.
+// Supports one query or 2-3 gfx1100 verification queries at budget 2048.
 // Single-token decode can reuse the idle split-attention workspace. An empty
 // or undersized span keeps the original attention kernel.
 void launch_qwen4_sparse_attn(
@@ -561,6 +562,14 @@ void launch_qwen4_shared_down_add(
     const __hip_bfloat16* act, const __hip_bfloat16* w_down,
     const __hip_bfloat16* glogit, __hip_bfloat16* moe_inout,
     int M, int D, int sh_inter, hipStream_t stream);
+
+// Qwen4-35B-A3B MTP verification on gfx1100, rows = 2 or 3.
+// Stacked [12352 or 9856, 2048] inputs and [2048, 4096] output weights.
+void launch_qwen4_verify_inputs_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
+    __hip_bfloat16* y0, __hip_bfloat16* y1, __hip_bfloat16* y2, __hip_bfloat16* y3,
+    int rows, bool linear, hipStream_t stream);
+void launch_qwen4_verify_output_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
+    __hip_bfloat16* y, int rows, hipStream_t stream);
 
 void launch_qwen4_bf16_gemv_4way(
     const __hip_bfloat16* x,

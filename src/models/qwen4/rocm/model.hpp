@@ -368,6 +368,7 @@ struct Qwen4BoundarySnapshot {
 // draft model. The target supplies the hidden rows at commit boundaries.
 struct Qwen4MtpRocm {
     bool enabled = false;
+    bool fast_verify = false;
     Qwen4LayerWeights layer;
     Qwen4HCWeights mixer;
     __hip_bfloat16 *fc_embedding = nullptr, *fc_hidden = nullptr;

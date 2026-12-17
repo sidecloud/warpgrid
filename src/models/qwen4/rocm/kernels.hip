@@ -3673,14 +3673,29 @@ __global__ void qwen4_sparse_attn_gqa8_gfx950_kernel(
 // from mapped RAM, keeping the absolute offsets expected by sparse attention.
 // The last group can include the token just written by QK prep. Never read
 // that token from the mirror or overwrite it in the device stage.
+template<bool Verify>
 __global__ void qwen4_gather_kv_gfx1100_kernel(
     const int32_t* __restrict__ selected, int group_budget, int pos,
     const uint4* __restrict__ host_k, const uint4* __restrict__ host_v,
     uint4* __restrict__ stage_k, uint4* __restrict__ stage_v) {
     constexpr int vectors_per_row = 2 * 256 / 8;
     const int i = blockIdx.x;
-    const int group = i < group_budget ? selected[i] : pos / 4;
+    const int t = Verify ? blockIdx.y : 0;
+    const int group = i < group_budget ? selected[t * group_budget + i] : pos / 4;
     if (group < 0) return;
+    if constexpr (Verify) {
+        // The first query owns the incomplete group at the prefix boundary.
+        // QK prep has already written every token at or after pos.
+        if (t && (i == group_budget || group >= pos / 4)) return;
+        if (t) {
+            // One block checks both halves of each earlier 512-entry list.
+            // Only the earliest query requesting a group writes its KV.
+            const int j = threadIdx.x;
+            bool seen = selected[j] == group || selected[j + 256] == group;
+            if (t == 2) seen |= selected[j + 512] == group || selected[j + 768] == group;
+            if (__syncthreads_or(seen)) return;
+        }
+    }
     const int row = group * 4 + threadIdx.x / vectors_per_row;
     if (row >= pos) return;
     const size_t j = (size_t)row * vectors_per_row + threadIdx.x % vectors_per_row;
@@ -3703,6 +3718,9 @@ void launch_qwen4_sparse_attn(
     if (T <= 0) return;
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
+    const bool verify = history && (T == 2 || T == 3) && start_pos >= budget && budget == 2048 &&
+                        Hq == 16 && Hkv == 2 && head_dim == 256 && idx_heads == 4 && idx_dim == 128 &&
+                        compress_ratio == 4 && q4_host_is_gfx1100();
     const int32_t* sel_ptr = nullptr;
     if (max_pos + 1 > budget) {
         int max_groups = (max_pos + 1) / compress_ratio;
@@ -3721,9 +3739,8 @@ void launch_qwen4_sparse_attn(
             hipLaunchKernelGGL(qwen4_qsa_score_groups_kernel, dim3((max_groups + threads - 1) / threads, T), dim3(threads), 0, stream,
                                idx_q, comp_k_cache, d_group_scores, T, start_pos, max_groups, idx_heads, idx_dim, compress_ratio);
         }
-        // One query still uses the scalar score kernel. Its nonnegative
-        // scores can use the same exact radix cutoff as tiled prefill.
-        const bool decode = T == 1 && idx_heads == 4 && idx_dim == 128 && compress_ratio == 4;
+        // Each decode or verification row has its own causal group count.
+        const bool decode = (T == 1 || verify) && idx_heads == 4 && idx_dim == 128 && compress_ratio == 4;
         if (max_groups >= 4096 && (tiled || (decode && q4_decode_radix_enabled()))) {
             hipLaunchKernelGGL(qwen4_qsa_topk_groups_kernel<true>, dim3(T), dim3(256), 0, stream,
                                d_group_scores, d_selected_groups, T, start_pos, max_groups, compress_ratio, group_budget);
@@ -3734,26 +3751,34 @@ void launch_qwen4_sparse_attn(
         sel_ptr = d_selected_groups;
     }
     if (history) {
-        if (T != 1 || !sel_ptr || !history->k || !history->v ||
+        if ((T != 1 && !verify) || !sel_ptr || !history->k || !history->v ||
             Hkv != 2 || head_dim != 256 || compress_ratio != 4)
-            throw std::invalid_argument("Qwen4 mapped KV requires sparse single-token decode with 2x256 KV and four-token groups");
+            throw std::invalid_argument("Qwen4 mapped KV requires sparse decode or gfx1100 MTP verification");
         // A tail of one contains only the current token. A full group is
         // already handled by the selector, including when pos % 4 == 3.
         const int tail = (start_pos + 1) % 4;
-        hipLaunchKernelGGL(qwen4_gather_kv_gfx1100_kernel,
-                           dim3(group_budget + (tail > 1)), dim3(256), 0, stream,
-                           sel_ptr, group_budget, start_pos,
-                           reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
-                           reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
+        auto gather = [&]<bool Verify>() {
+            hipLaunchKernelGGL((qwen4_gather_kv_gfx1100_kernel<Verify>),
+                               dim3(group_budget + (tail > 1), T), dim3(256), 0, stream,
+                               sel_ptr, group_budget, start_pos,
+                               reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
+                               reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
+        };
+        if (verify) gather.template operator()<true>();
+        else gather.template operator()<false>();
     }
-    if (T == 1 && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
+    if ((T == 1 || verify) && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
         head_dim == gfx1100_attn::dim && compress_ratio == 4 && budget == gfx1100_attn::budget &&
         decode_scratch.size() >= gfx1100_attn::scratch_floats &&
         reinterpret_cast<uintptr_t>(decode_scratch.data()) % alignof(uint4) == 0 && q4_host_is_gfx1100()) {
         const char* setting = std::getenv("WARPGRID_Q4_ATTN_DECODE");
         if (!setting || std::atoi(setting) != 0) {
-            gfx1100_attn::launch(q, gate, k_cache, v_cache, sel_ptr, out,
-                                 start_pos + 1, decode_scratch.data(), stream);
+            for (int t = 0; t < T; ++t) {
+                const int offset = t * Hq * head_dim;
+                gfx1100_attn::launch(q + offset, gate + offset, k_cache, v_cache,
+                    sel_ptr ? sel_ptr + t * group_budget : nullptr, out + offset,
+                    start_pos + t + 1, decode_scratch.data(), stream);
+            }
             return;
         }
     }
@@ -9179,6 +9204,8 @@ void launch_qwen4_shared_down_add(
         hipLaunchKernelGGL((qwen4_shared_down_add_kernel<8>), grid, block, 0, stream, act, w_down, glogit, moe_inout, M, D, sh_inter);
     }
 }
+
+#include "verify_gfx1100.hiph"
 
 template <int BM>
 __global__ void qwen4_bf16_gemv_4way_kernel(
