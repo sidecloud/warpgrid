@@ -69,7 +69,71 @@ __global__ void output(const B* __restrict__ x, const B* __restrict__ w, B* __re
         if (lane == 0) y[r * 2048 + d] = __float2bfloat16(value);
     }
 }
+
+// One wave per position. The fixed eight-element loops let the compiler
+// keep probabilities in registers throughout the top-k selection.
+__global__ void route(const B* logits, int32_t* ids, float* weights, bool normalize) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    float vals[8];
+    float max_v = -FLT_MAX;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i] = float(logits[row * 256 + 32 * i + lane]);
+        max_v = fmaxf(max_v, vals[i]);
+    }
+    max_v = q4_warp_max(max_v);
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vals[i] = expf(vals[i] - max_v);
+        sum += vals[i];
+    }
+    sum = __shfl(q4_warp_sum(sum), 0);
+    const float inv_sum = sum > 0.f ? 1.f / sum : 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) vals[i] *= inv_sum;
+
+    int id = 0;
+    float weight = 0.f, total = 0.f;
+    #pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
+        // Increasing IDs and a strict comparison keep the lowest ID on ties.
+        float best = vals[0];
+        int index = lane;
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            if (vals[i] > best) index = 32 * i + lane;
+            best = fmaxf(best, vals[i]);
+        }
+        q4_warp_argmax(best, index);
+        index = __shfl(index, 0);
+        best = __shfl(best, 0);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (32 * i + lane == index) vals[i] = -2.f;
+        if (lane == k) {
+            id = index;
+            weight = best;
+        }
+        total += best;
+    }
+    if (lane < 8) {
+        ids[row * 8 + lane] = id;
+        if (normalize && total > 0.f) weight *= 1.f / total;
+        weights[row * 8 + lane] = weight;
+    }
+}
 } // namespace gfx1100_verify
+
+void launch_qwen4_verify_route_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
+    __hip_bfloat16* logits, int32_t* ids, float* weights, int rows, bool normalize, hipStream_t stream) {
+    if (rows != 2 && rows != 3) throw std::invalid_argument("Expected two or three MTP verification rows");
+    // Independent projection blocks preserve the exact single-token reduction.
+    hipLaunchKernelGGL((qwen4_bf16_gemv_kernel<true>), dim3(256, rows), dim3(256), 0, stream,
+                       x, w, logits, 256, 2048);
+    hipLaunchKernelGGL(gfx1100_verify::route, dim3(rows), dim3(32), 0, stream,
+                       logits, ids, weights, normalize);
+}
 
 void launch_qwen4_verify_inputs_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
     __hip_bfloat16* y0, __hip_bfloat16* y1, __hip_bfloat16* y2, __hip_bfloat16* y3,

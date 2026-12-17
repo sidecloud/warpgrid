@@ -4887,16 +4887,11 @@ __device__ __forceinline__ void q4_warp_argmax(float& val, int32_t& idx) {
     }
 }
 
-template<bool Verify>
 __global__ void qwen4_moe_router_kernel(
     const __hip_bfloat16* __restrict__ logits,
     int32_t* __restrict__ topk_ids,
     float* __restrict__ topk_weights,
     int E, int K, bool norm_topk_prob) {
-    if constexpr (Verify) {
-        E = 256;
-        K = 8;
-    }
     int t = blockIdx.x;
     int lane = threadIdx.x; // 1 wavefront (64 on CDNA, 32 on RDNA)
     const __hip_bfloat16* row = logits + (size_t)t * E;
@@ -4926,8 +4921,6 @@ __global__ void qwen4_moe_router_kernel(
         vals[i] *= inv_sum;
     }
 
-    int32_t picked_id = 0;
-    float picked_weight = 0.0f;
     float wsum = 0.0f;
     for (int k = 0; k < K; ++k) {
         float bv = -1.0f;
@@ -4945,33 +4938,16 @@ __global__ void qwen4_moe_router_kernel(
         q4_warp_argmax(wv, wi);
         int32_t win_i = __shfl(wi, 0);
         float win_v = __shfl(wv, 0);
-        if constexpr (Verify) {
-            // Each winning rank belongs to one lane. Keep the eight values
-            // in registers and issue a single coalesced store to the host.
-            #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                if (i * 32 + lane == win_i) vals[i] = -2.0f;
-            if (lane == k) {
-                picked_id = win_i;
-                picked_weight = win_v;
-            }
+        if (best_slot >= 0 && bi == win_i) {
+            vals[best_slot] = -2.0f;
+        }
+        if (lane == 0) {
+            topk_ids[(size_t)t * K + k] = win_i;
+            topk_weights[(size_t)t * K + k] = win_v;
             wsum += win_v;
-        } else {
-            if (best_slot >= 0 && bi == win_i) vals[best_slot] = -2.0f;
-            if (lane == 0) {
-                topk_ids[(size_t)t * K + k] = win_i;
-                topk_weights[(size_t)t * K + k] = win_v;
-                wsum += win_v;
-            }
         }
     }
-    if constexpr (Verify) {
-        if (lane < K) {
-            if (norm_topk_prob && wsum > 0.0f) picked_weight *= 1.0f / wsum;
-            topk_ids[t * K + lane] = picked_id;
-            topk_weights[t * K + lane] = picked_weight;
-        }
-    } else if (lane == 0 && norm_topk_prob && wsum > 0.0f) {
+    if (lane == 0 && norm_topk_prob && wsum > 0.0f) {
         float inv_w = 1.0f / wsum;
         for (int k = 0; k < K; ++k) {
             topk_weights[(size_t)t * K + k] *= inv_w;
@@ -5015,7 +4991,7 @@ void launch_qwen4_moe_router(
     int T, int E, int K, bool norm_topk_prob, hipStream_t stream) {
     if (T <= 0) return;
     int ws = q4_host_warp_size();
-    hipLaunchKernelGGL((qwen4_moe_router_kernel<false>), dim3(T), dim3(ws), 0, stream,
+    hipLaunchKernelGGL(qwen4_moe_router_kernel, dim3(T), dim3(ws), 0, stream,
                        logits, topk_ids, topk_weights, E, K, norm_topk_prob);
 }
 
@@ -7852,15 +7828,6 @@ void launch_qwen4_bf16_gemv(
     int ws = q4_host_warp_size();
     int threads = (K >= 2048) ? 256 : ((N >= 64) ? ws : 128);
     hipLaunchKernelGGL((qwen4_bf16_gemv_kernel<false>), dim3(N), dim3(threads), 0, stream, x, w, out, N, K);
-}
-
-void launch_qwen4_verify_route_gfx1100(const __hip_bfloat16* x, const __hip_bfloat16* w,
-    __hip_bfloat16* logits, int32_t* ids, float* weights, int rows, bool normalize, hipStream_t stream) {
-    // Independent projection blocks preserve the exact single-token reduction.
-    hipLaunchKernelGGL((qwen4_bf16_gemv_kernel<true>), dim3(256, rows), dim3(256), 0, stream,
-                       x, w, logits, 256, 2048);
-    hipLaunchKernelGGL((qwen4_moe_router_kernel<true>), dim3(rows), dim3(32), 0, stream,
-                       logits, ids, weights, 256, 8, normalize);
 }
 
 // ---------------------------------------------------------------------------
