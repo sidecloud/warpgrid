@@ -183,7 +183,7 @@ tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/dflash2/rocm/kernels.o 
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/dflash2/rocm/kernels.o src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
 
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
-tests/test_qwen4_rocm_prefill: tests/test_qwen4_rocm_prefill.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
+tests/test_qwen4_rocm_prefill: tests/test_qwen4_rocm_prefill.hip tests/qwen4_rocm_projection_check.hpp $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
 test: tests/test_host tests/test_rocm_kernels
