@@ -266,6 +266,37 @@ static void test_gfx11_nvfp4_unpack() {
     }
 }
 
+static void test_qwen4_rocm_moe_batches() {
+    for (int limit : {1, 2, 4}) {
+        for (int full = 1; full <= 32; ++full) {
+            for (bool ahead : {false, true}) {
+                if (ahead && full < 3) continue;
+                int consumed = 0, copies = 0;
+                for (int chunk = 0; chunk < full; ++chunk) {
+                    const auto b = ink::Qwen4MoeBatch::plan(chunk, full, limit, ahead);
+                    EXPECT_EQ(b.index, chunk - consumed);
+                    EXPECT_TRUE(b.index >= 0 && b.index < b.width && b.width <= limit);
+                    if (b.index + 1 == b.width) consumed += b.width;
+                    if (b.prefetch) {
+                        EXPECT_TRUE(consumed > 0);
+                        EXPECT_EQ(chunk + 1, std::max(1, full - 4));
+                        ++copies;
+                    }
+                }
+                EXPECT_EQ(consumed, full);
+                EXPECT_EQ(copies, ahead ? 1 : 0);
+                const auto tail = ink::Qwen4MoeBatch::plan(full, full, limit, ahead);
+                EXPECT_EQ(tail.index, 0);
+                EXPECT_EQ(tail.width, 1);
+                EXPECT_TRUE(!tail.prefetch);
+            }
+        }
+    }
+    EXPECT_EQ(ink::Qwen4MoeBatch::plan(0, 4, 4, true).width, 1);
+    EXPECT_EQ(ink::Qwen4MoeBatch::plan(1, 4, 4, true).width, 3);
+    EXPECT_EQ(ink::Qwen4MoeBatch::plan(0, 8, 4, true).width, 4);
+}
+
 static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     const auto lo = ink::Qwen4ColdExpertStageLayout::make(64, 16, 64, 16);
     EXPECT_EQ(lo.off_gate_w, 0u);
@@ -17189,6 +17220,7 @@ int main(int argc, char** argv) {
     run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
     run_test("test_qwen4_config_load_defaults_and_overrides", test_qwen4_config_load_defaults_and_overrides);
     run_test("test_gfx11_nvfp4_unpack", test_gfx11_nvfp4_unpack);
+    run_test("test_qwen4_rocm_moe_batches", test_qwen4_rocm_moe_batches);
     run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
     run_test("test_qwen4_rocm_indexed_victims", test_qwen4_rocm_indexed_victims);
     run_test("test_qwen4_rocm_prefetch_slots", test_qwen4_rocm_prefetch_slots);

@@ -24,6 +24,25 @@
 
 namespace ink {
 
+// Attention still runs one chunk at a time. Only batch full chunks of
+// routed MoE. For short windows finish the first group before the next
+// layer starts reserving slots, leaving up to four chunks for overlap.
+struct Qwen4MoeBatch {
+    int index = 0;
+    int width = 1;
+    bool prefetch = false;
+
+    static Qwen4MoeBatch plan(int chunk, int full, int limit, bool ahead) {
+        if (chunk >= full) return {};  // partial tail
+        const int trigger = std::max(1, full - 4);
+        const int first = ahead ? std::min(limit, trigger) : limit;
+        const bool lead = chunk < first;
+        const int index = lead ? chunk : (chunk - first) % limit;
+        const int width = std::min(lead ? first : limit, full - chunk + index);
+        return {index, width, ahead && chunk + 1 == trigger};
+    }
+};
+
 // Disk-backed expert tensor slices for one routed NVFP4 expert (cold-MoE mode).
 struct Qwen4ColdExpertSlices {
     SafetensorsFile::ResolvedSlice w_gate;

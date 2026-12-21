@@ -1357,6 +1357,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
     }
 
+    // Opt in separately from the attention window. Grouping needs more
+    // scratch and is only validated for the single-slot gfx1100 model.
+    moe_prefill_chunks = 1;
+    const char* batch = std::getenv("WARPGRID_Q4_MOE_PREFILL_CHUNKS");
+    if (batch && cold_moe_active && mapped_gfx1100 && !moe_is_fp8 && !fast_fp8 &&
+        max_batch_tokens == 2048 && max_seq_len >= 2 * max_batch_tokens &&
+        D == 2048 && inter == 512 && sh_inter_loc == 512 && cfg.num_experts_per_tok == 8 &&
+        cfg.hc_count == 4 && cfg.ple_layer_ids.size() <= 1 && dflash2_dir.empty()) {
+        if (!std::strcmp(batch, "2")) moe_prefill_chunks = 2;
+        if (!std::strcmp(batch, "4")) moe_prefill_chunks = 4;
+    }
+    const size_t moe_rows = (size_t)max_batch_tokens * moe_prefill_chunks;
+    const size_t routes = moe_rows * cfg.num_experts_per_tok;
+
     // Cold-MoE pool allocation: shared across all MoE layers, contiguous [S slots].
     // Default 4096 slots (~6.75 GiB): measured 34.4 vs 25.6 tok/s decode at
     // 2048 (evictions 0 vs frequent). Override with WARPGRID_Q4_COLD_POOL or
@@ -1388,8 +1402,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             const double est_vram_prefix_gb = (cache.stream || host_hicache_planned) ? 0.0 : cache.prefix_gb;
             const size_t reserve_bytes = Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
                 cfg, max_seq_len, max_slots, max_batch_tokens, kv_stream, est_vram_prefix_gb);
+            // Extra mixed/output rows, routed activations and indices.
+            // The sorted inputs and outputs share one allocation below.
+            const size_t extra_rows = moe_rows - max_batch_tokens;
+            const size_t extra_sorted = moe_prefill_chunks == 4 ? 2 * max_batch_tokens : 0;
+            const size_t extra_bytes = extra_rows * (sizeof(__hip_bfloat16) * (2 * D + cfg.hc_count) +
+                cfg.num_experts_per_tok * (sizeof(__hip_bfloat16) * inter + 6 * sizeof(int32_t))) +
+                extra_sorted * cfg.num_experts_per_tok * D * sizeof(__hip_bfloat16);
             max_pool_bytes = Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
-                pool_budget_gb, free_vram, reserve_bytes);
+                pool_budget_gb, free_vram, reserve_bytes + extra_bytes);
         }
         cold_pool_slots = Qwen4ColdExpertStageLayout::plan_pool_slots(
             cold_pool_slots, pool_budget_gb, cold_stage_layout.raw_bytes,
@@ -1466,16 +1487,16 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         } else {
             cold_ram.reset();
         }
-        h_topk.assign((size_t)max_batch_tokens * cfg.num_experts_per_tok, 0);
+        h_topk.assign(routes, 0);
         d_topk_pool_ids = reinterpret_cast<int32_t*>(
-            gpu_alloc(sizeof(int32_t) * (size_t)max_batch_tokens * cfg.num_experts_per_tok));
+            gpu_alloc(sizeof(int32_t) * routes));
         // Reusable staging buffers (sized once; stage_cold_moe reuses capacity).
         cold_seen.assign(cfg.num_experts, 0);
         cold_unique.reserve(cfg.num_experts);
         cold_e_to_slot.assign(cfg.num_experts, -1);
-        cold_pool_ids.assign((size_t)max_batch_tokens * cfg.num_experts_per_tok, 0);
+        cold_pool_ids.assign(routes, 0);
         Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&d_h_pool_ids_pinned),
-                                  sizeof(int32_t) * (size_t)max_batch_tokens * cfg.num_experts_per_tok,
+                                  sizeof(int32_t) * routes,
                                   hipHostMallocDefault));
         fprintf(stderr,
                 "[warpgrid-qwen4-rocm] Cold-MoE ENABLED: %d pool slots (%.2f GiB), "
@@ -1587,10 +1608,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         Q4_HIP_CHECK(hipMemcpy(d_fp8_one, &one_v, sizeof(float), hipMemcpyHostToDevice));
     }
     d_hc_up        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * hc_D));
-    d_hc_inj       = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.hc_count));
+    d_hc_inj       = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * moe_rows * cfg.hc_count));
     d_hc_inj_alt   = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.hc_count));
-    d_mixed        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
-    d_sub_out      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
+    d_mixed        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * moe_rows * D));
+    d_sub_out      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * moe_rows * D));
     if (kv_stream) {
         // Shared per-layer VRAM stage: holds one full-layer's [0..pos] KV at absolute
         // positions (same layout as a k_cache[i]); reused across all full layers.
@@ -1666,23 +1687,26 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_attn_split   = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * (size_t)attn_split_cap_ts * q_heads_loc * 258));
 
     d_router_logits   = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * E));
-    d_topk_ids        = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
-    d_topk_weights    = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * T * cfg.num_experts_per_tok));
+    d_topk_ids        = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * routes));
+    d_topk_weights    = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * routes));
     // Cold-MoE prefill routes through the grouped path keyed by POOL SLOT, so the
     // per-group arrays must cover cold_pool_slots (>> E), not just E experts.
     int moe_groups = cold_moe_active ? std::max(E, cold_pool_slots) : E;
     d_moe_exp_counts  = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * moe_groups));
     d_moe_exp_offsets = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (moe_groups + 1)));
     d_moe_exp_cursors = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * moe_groups));
-    d_moe_sorted_tk   = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
-    d_moe_tk_to_sorted= reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
-    size_t max_moe_tiles = ((size_t)T * cfg.num_experts_per_tok + 3) / 4 + moe_groups;
+    d_moe_sorted_tk   = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * routes));
+    d_moe_tk_to_sorted= reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * routes));
+    size_t max_moe_tiles = (routes + 3) / 4 + moe_groups;
     d_moe_tile_buf    = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (1 + 3 * max_moe_tiles)));
-    d_moe_x_sorted    = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * D));
-    d_moe_down_sorted = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * D));
+    d_moe_x_sorted    = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * routes * D));
+    // Gate/up finishes reading sorted inputs before down writes its
+    // output on the same stream. Keep the activation buffer separate.
+    d_moe_down_sorted = moe_prefill_chunks > 1 ? d_moe_x_sorted :
+        reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * routes * D));
     max_batch_logits  = std::max(8, max_slots * 8);
     d_verify_argmax   = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * max_batch_logits));
-    d_moe_act         = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * inter));
+    d_moe_act         = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * routes * inter));
     d_shared_gate     = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * sh_inter_loc));
     d_shared_up       = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * sh_inter_loc));
     d_shared_out      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
@@ -3112,6 +3136,11 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     };
     prefetch_history(0);
 
+    // Each pending chunk retains its mixed rows, injection coefficients
+    // and hyper state until the routed expert batch is complete.
+    Qwen4MoeBatch batch;
+    __hip_bfloat16* states[4]{};
+    auto* d_mixed = this->d_mixed;
     __hip_bfloat16* cur_hyper = d_hyper;
     __hip_bfloat16* alt_hyper = d_hyper_alt;
     __hip_bfloat16* cur_hc_inj = d_hc_inj;
@@ -3503,9 +3532,16 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
 
         mark_start();
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
-        launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+        const int route = batch.index * T * K;
+        launch_qwen4_moe_router(d_router_logits, d_topk_ids + route, d_topk_weights + route,
+                                T, E, K, cfg.norm_topk_prob, stream);
         if (lw.moe_cold) {
-            stage_cold_moe(lw, l, T, d_topk_ids, d_topk_pool_ids);
+            states[batch.index] = cur_hyper;
+            if (batch.index + 1 < batch.width) {
+                sync_mark(prof.moe_ms, ev0, ev1);
+                return;
+            }
+            stage_cold_moe(lw, l, T * batch.width, d_topk_ids, d_topk_pool_ids);
             if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
                 if (lw.moe_is_fp8) {
                     launch_qwen4_moe_shared_fp8(
@@ -3542,14 +3578,14 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                         d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
                 } else {
                     launch_qwen4_moe_nvfp4_prefill(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        this->d_mixed, d_topk_pool_ids, d_topk_weights,
                         pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
                         pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
                         pool_w_down, pool_w_down_sc, pool_w_down_gs,
                         d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                         d_moe_sorted_tk, d_moe_tk_to_sorted,
                         d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf,
+                        d_sub_out, T * batch.width, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf,
                         static_cast<int>(cold_unique.size()));
                 }
             } else {
@@ -3644,27 +3680,33 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         // T<=8) already folds both in; run them separately only when the routed
         // MoE launch above did not (cold middle path and resident middle path).
         if (!(T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0)) {
-            mark_start();
-            if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
-                launch_qwen4_shared_gate_up_swiglu(
-                    d_mixed, lw.shared_gate_proj, lw.shared_up_proj, lw.shared_expert_gate,
-                    d_shared_gate, d_shared_glogit, T, sh_inter, D, stream);
-                launch_qwen4_shared_down_add(
-                    d_shared_gate, lw.shared_down_proj, d_shared_glogit, d_sub_out,
-                    T, D, sh_inter, stream);
-            } else {
-                linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
-                linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
-                launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
-                linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
-                gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
-                launch_qwen4_add_gated_shared(d_sub_out, d_shared_out, d_shared_glogit, T, D, stream);
-            }
-            sync_mark(prof.shared_ms, ev0, ev1);
+            for (int j = 0; j < batch.width; ++j) {
+                auto* input = this->d_mixed + j * T * D;
+                auto* output = d_sub_out + j * T * D;
+                auto* state = batch.width == 1 ? cur_hyper : states[j];
+                auto* inj = batch.width == 1 ? cur_hc_inj : d_hc_inj + j * T * hc;
+                mark_start();
+                if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
+                    launch_qwen4_shared_gate_up_swiglu(
+                        input, lw.shared_gate_proj, lw.shared_up_proj, lw.shared_expert_gate,
+                        d_shared_gate, d_shared_glogit, T, sh_inter, D, stream);
+                    launch_qwen4_shared_down_add(
+                        d_shared_gate, lw.shared_down_proj, d_shared_glogit, output,
+                        T, D, sh_inter, stream);
+                } else {
+                    linear_proj(T, sh_inter, D, input, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+                    linear_proj(T, sh_inter, D, input, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+                    launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
+                    linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
+                    gemm_bf16(T, 1, D, input, lw.shared_expert_gate, d_shared_glogit);
+                    launch_qwen4_add_gated_shared(output, d_shared_out, d_shared_glogit, T, D, stream);
+                }
+                sync_mark(prof.shared_ms, ev0, ev1);
 
-            mark_start();
-            launch_qwen4_hc_inject(cur_hyper, d_sub_out, cur_hc_inj, cur_hyper, T, hc, D, stream);
-            sync_mark(prof.hc_ms, ev0, ev1);
+                mark_start();
+                launch_qwen4_hc_inject(state, output, inj, state, T, hc, D, stream);
+                sync_mark(prof.hc_ms, ev0, ev1);
+            }
         }
 
         if (df2.loaded && d_aux_taps && tap_mode != 1) {
@@ -3688,7 +3730,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     // Start after the first chunk at the earliest. Leave two to four full
     // chunks of work to overlap with the next layer's PCIe reads.
     const bool ahead = grouped && expert_prefetch && expert_gather && count >= 3 * max_batch_tokens;
-    const int copy_at = ahead ? std::max(0, count / max_batch_tokens - 5) * max_batch_tokens : -1;
+    const int full = count / max_batch_tokens;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (!grouped) {
             run_layer(l);
@@ -3703,10 +3745,12 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             auto* state = off == 0 ? d_hyper : d_prefill_hyper + (size_t)(off - max_batch_tokens) * hc_D;
             cur_hyper = state;
             alt_hyper = d_hyper_alt;
-            cur_hc_inj = d_hc_inj;
+            batch = Qwen4MoeBatch::plan(off / max_batch_tokens, full, moe_prefill_chunks, ahead);
+            d_mixed = this->d_mixed + batch.index * T * D;
+            cur_hc_inj = d_hc_inj + batch.index * T * hc;
             alt_hc_inj = d_hc_inj_alt;
             run_layer(l);
-            if (off == copy_at && l + 1 < cfg.num_hidden_layers && layers[l + 1].moe_cold)
+            if (batch.prefetch && l + 1 < cfg.num_hidden_layers && layers[l + 1].moe_cold)
                 next_experts.start(l + 1);
             // A tail of 1..4 tokens can swap buffers in the fused HC path.
             if (cur_hyper != state) {
@@ -3719,6 +3763,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     }
     // Only the final chunk needs logits. All chunks have already committed
     // their attention, convolution and recurrent state.
+    d_mixed = this->d_mixed;
     run_hc_pre(final_hc, false);
     if (!save_verify_snaps && slot_id >= 0 && slot_id < (int)slot_prefilled_pos.size()) {
         slot_prefilled_pos[slot_id] = start_pos + T;
