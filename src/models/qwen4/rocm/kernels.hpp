@@ -335,6 +335,8 @@ struct Qwen4ExpertPool {
 };
 void launch_qwen4_expert_gather(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
                                 size_t weight_bytes, size_t scale_bytes, hipStream_t stream);
+void launch_qwen4_expert_prefetch_gfx1100(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                         size_t weight_bytes, size_t scale_bytes, hipStream_t stream);
 
 // MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
 void launch_qwen4_moe_router(

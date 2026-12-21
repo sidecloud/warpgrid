@@ -429,6 +429,9 @@ public:
     uint8_t* h_cold_ram = nullptr;          // optional mapped backing for cold_ram
     const uint8_t* d_cold_ram = nullptr;    // device alias of the same allocation
     bool expert_gather = false;
+    bool expert_prefetch = false;
+    hipEvent_t expert_slots_free = nullptr;
+    hipEvent_t expert_prefetch_ready = nullptr;
     std::vector<int32_t> cold_pool_ids;   // [max_batch_tokens * K] (pageable scratch)
     int32_t* d_h_pool_ids_pinned = nullptr; // pinned H2D staging (true async)
     // Pinned async DMA ring + ink::ExpertReadQueue for Cold-MoE expert misses

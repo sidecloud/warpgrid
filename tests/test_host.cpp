@@ -369,6 +369,7 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
         // Slots stay unowned until install_miss commits.
         EXPECT_EQ(lru.slot_owner(slots[0]), -1);
         EXPECT_EQ(lru.slot_owner(slots[1]), -1);
+        EXPECT_TRUE(!lru.contains(0, 1));
         for (const auto& [eid, slot] : misses) {
             lru.install_miss(0, eid, slot, [] {});
         }
@@ -377,6 +378,9 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     EXPECT_TRUE(!lru.is_pinned(slots[1]));
     EXPECT_EQ(lru.slot_owner(slots[0]), 1);
     EXPECT_EQ(lru.slot_owner(slots[1]), 2);
+    EXPECT_TRUE(lru.contains(0, 2));
+    EXPECT_TRUE(!lru.contains(1, 2));
+    EXPECT_EQ(lru.hits(), 0u);
     EXPECT_EQ(lru.misses(), 2u);
 
     // Bump expert 1's frequency so expert 2 is the victim when the pool fills.
@@ -407,12 +411,105 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     EXPECT_TRUE(failed_slot >= 0);
     EXPECT_EQ(lru.slot_owner(failed_slot), -1);
     EXPECT_TRUE(!lru.is_pinned(failed_slot));
+    EXPECT_TRUE(!lru.contains(0, 2));
+    EXPECT_TRUE(!lru.contains(0, 4));
     // Expert 3 stayed published, expert 1 stayed cached, expert 4 is NOT cached.
     const int32_t check[] = {1, 3, 4};
     lru.prepare_batch(0, check, 3, slots, misses);
     EXPECT_EQ(misses.size(), 1u);
     EXPECT_EQ(misses[0].first, 4);
     EXPECT_EQ(misses[0].second, failed_slot);
+}
+
+static void test_qwen4_rocm_prefetch_slots() {
+    ink::Qwen4ColdExpertLru pool;
+    pool.init(8, 4, true);
+    const int32_t all[] = {0, 1, 2, 3};
+    std::vector<int> active, next;
+    std::vector<std::pair<int, int>> demand, pending;
+    pool.prepare_batch(0, all, 4, active, demand);
+    pool.reserve_batch(1, all, 4, next, pending);
+    EXPECT_EQ(pending.size(), 4u);
+    {
+        ink::Qwen4ColdExpertLru::BatchPinGuard guard{&pool, &next};
+        // Worst case: another full layer turns over while every future
+        // destination is in flight. Only the four unpinned slots can move.
+        pool.prepare_batch(2, all, 4, active, demand);
+        for (const auto& [id, slot] : pending) {
+            EXPECT_TRUE(pool.is_pinned(slot));
+            EXPECT_EQ(pool.slot_owner(slot), -1);
+            EXPECT_TRUE(!pool.contains(1, id));
+            pool.install_miss(1, id, slot, [] {}, true);
+        }
+    }
+    EXPECT_EQ(pool.prefetches(), 4u);
+    EXPECT_EQ(pool.prefetch_hits(), 0u);
+    EXPECT_EQ(pool.misses(), 8u);
+    EXPECT_EQ(pool.hits(), 0u);
+    for (int i = 0; i < 2; ++i) {
+        pool.prepare_batch(1, all, 3, active, demand);
+        EXPECT_TRUE(demand.empty());
+        EXPECT_EQ(pool.prefetch_hits(), 3u);
+        for (int j = 0; j < 3; ++j) EXPECT_EQ(active[j], next[j]);
+    }
+    EXPECT_EQ(pool.hits(), 6u);
+    pool.invalidate_slot_range(next[3], 1);
+    pool.prepare_batch(1, all, 4, active, demand);
+    EXPECT_EQ(demand.size(), 1u);
+    EXPECT_EQ(pool.prefetch_hits(), 3u);
+    for (int s : next) EXPECT_TRUE(!pool.is_pinned(s));
+}
+
+static void test_qwen4_rocm_indexed_victims() {
+    // The index must pick exactly the same slots as the shared linear scan.
+    std::mt19937 rng(20261217);
+    ink::Qwen4ColdExpertLru scan, tree;
+    std::vector<int> a, b;
+    std::vector<std::pair<int, int>> ma, mb;
+    for (int cap : {1, 3, 16, 31, 257, 3072}) {
+        scan.init(cap);
+        tree.init(cap, 256, true);
+        std::vector<int32_t> experts(256);
+        for (int i = 0; i < 256; ++i) experts[i] = i;
+        for (int i = 0; i < 1600; ++i) {
+            const int layer = int(rng() % 20);
+            const int n = std::min(cap, i % 59 == 0 ? 256 : 8);
+            std::shuffle(experts.begin(), experts.end(), rng);
+            if (i % 103 == 0) {
+                scan.populate_contiguous(layer, cap - n, n);
+                tree.populate_contiguous(layer, cap - n, n);
+            }
+            if (i % 71 == 0) {
+                scan.invalidate_slot_range(0, n);
+                tree.invalidate_slot_range(0, n);
+            }
+            scan.reserve_batch(layer, experts.data(), n, a, ma);
+            tree.reserve_batch(layer, experts.data(), n, b, mb);
+            ink::Qwen4ColdExpertLru::BatchPinGuard ga{&scan, &a}, gb{&tree, &b};
+            EXPECT_TRUE(a == b && ma == mb);
+            for (const auto& [id, slot] : ma) {
+                const bool fail = rng() % 127 == 0;
+                for (auto* pool : {&scan, &tree}) {
+                    EXPECT_TRUE(pool->is_pinned(slot));
+                    try {
+                        pool->install_miss(layer, id, slot, [fail] {
+                            if (fail) throw std::runtime_error("simulated upload failure");
+                        });
+                    } catch (const std::runtime_error&) {
+                        EXPECT_TRUE(fail);
+                    }
+                    EXPECT_EQ(pool->slot_owner(slot), fail ? -1 : layer * 256 + id);
+                }
+            }
+        }
+        EXPECT_EQ(tree.hits(), scan.hits());
+        EXPECT_EQ(tree.misses(), scan.misses());
+        EXPECT_EQ(tree.evictions(), scan.evictions());
+        EXPECT_TRUE(tree.lfu_decays() > 0);
+        EXPECT_EQ(tree.lfu_decays(), scan.lfu_decays());
+        for (int slot = 0; slot < cap; ++slot)
+            EXPECT_EQ(tree.slot_owner(slot), scan.slot_owner(slot));
+    }
 }
 
 static void test_qwen4_rocm_cold_moe_read_batch_and_ram_tier() {
@@ -17093,6 +17190,8 @@ int main(int argc, char** argv) {
     run_test("test_qwen4_config_load_defaults_and_overrides", test_qwen4_config_load_defaults_and_overrides);
     run_test("test_gfx11_nvfp4_unpack", test_gfx11_nvfp4_unpack);
     run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
+    run_test("test_qwen4_rocm_indexed_victims", test_qwen4_rocm_indexed_victims);
+    run_test("test_qwen4_rocm_prefetch_slots", test_qwen4_rocm_prefetch_slots);
     run_test("test_qwen4_rocm_cold_moe_read_batch_and_ram_tier", test_qwen4_rocm_cold_moe_read_batch_and_ram_tier);
     run_test("test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery", test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery);
     run_test("test_safetensors_header_validation_errors", test_safetensors_header_validation_errors);

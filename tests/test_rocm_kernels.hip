@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -5119,9 +5120,11 @@ static void test_gfx1100_moe_prefill(const char* name, int active_experts,
     }, default_bm ? nullptr : "1");
 }
 
-static void test_gfx1100_decode_experts() {
-    constexpr size_t weights = 256 * 16, scales = 9 * 16, span = weights + scales;
-    constexpr size_t stride = 3 * span + 16;
+static void test_gfx1100_expert_copies(bool prefetch) {
+    const size_t weights = prefetch ? 524288 : 256 * 16;
+    const size_t scales = prefetch ? 65536 : 9 * 16;
+    const size_t span = weights + scales;
+    const size_t stride = 3 * span + (prefetch ? 64 : 16);
     constexpr int slots = 11, count = ink::Qwen4ExpertBatch::capacity;
     PrefillBuffers b;
     ink::Qwen4ExpertBatch batch{};
@@ -5135,6 +5138,8 @@ static void test_gfx1100_decode_experts() {
         pool.scales[p] = b.alloc<uint8_t>(slots * scales);
         pool.globals[p] = b.alloc<float>(slots);
         CHECK_HIP(hipMemset(pool.weights[p], 0, slots * weights));
+        CHECK_HIP(hipMemset(pool.scales[p], 0, slots * scales));
+        CHECK_HIP(hipMemset(pool.globals[p], 0, slots * sizeof(float)));
     }
     std::mt19937 rng(402);
     for (int i = 0; i < count; ++i) {
@@ -5145,27 +5150,35 @@ static void test_gfx1100_decode_experts() {
     }
     bool ok = true;
     for (int n : {1, 3, count}) {
-        ink::launch_qwen4_expert_gather(batch, n, pool, weights, scales, nullptr);
+        if (prefetch)
+            ink::launch_qwen4_expert_prefetch_gfx1100(batch, n, pool, weights, scales, nullptr);
+        else
+            ink::launch_qwen4_expert_gather(batch, n, pool, weights, scales, nullptr);
         CHECK_HIP(hipDeviceSynchronize());
         for (int p = 0; p < 3; ++p) {
             const auto w = b.read(pool.weights[p], slots * weights);
             const auto sc = b.read(pool.scales[p], slots * scales);
             const auto gs = b.read(pool.globals[p], slots);
-            for (int i = 0; i < count; ++i) {
+            std::array<bool, slots> written{};
+            for (int i = 0; i < n; ++i) {
                 const auto* src = host + i * stride;
                 const int slot = batch.entries[i].slot;
-                if (i >= n) {
-                    ok &= w[slot * weights] == 0;
-                    continue;
-                }
+                written[slot] = true;
                 ok &= !std::memcmp(w.data() + slot * weights, src + p * span, weights);
                 ok &= !std::memcmp(sc.data() + slot * scales, src + p * span + weights, scales);
                 ok &= gs[slot] == 1.f + i * 3 + p;
             }
+            auto zero = [](uint8_t v) { return v == 0; };
+            for (int s = 0; s < slots; ++s) {
+                if (written[s]) continue;
+                ok &= std::all_of(w.begin() + s * weights, w.begin() + (s + 1) * weights, zero);
+                ok &= std::all_of(sc.begin() + s * scales, sc.begin() + (s + 1) * scales, zero);
+                ok &= gs[s] == 0.f;
+            }
         }
     }
     CHECK_HIP(hipHostFree(host));
-    check_true("gfx1100_decode_expert_gather_exact", ok);
+    check_true(prefetch ? "gfx1100_prefill_expert_prefetch_exact" : "gfx1100_decode_expert_gather_exact", ok);
 }
 
 static void test_gfx1100_projected_conv() {
@@ -8048,7 +8061,8 @@ int main() {
         test_gfx1100_moe_prefill<128, 128, 3329, 159>("gfx1100_moe_below_threshold", 5, "WARPGRID_Q4_MOE_BM64", 32);
         test_gfx1100_moe_prefill<128, 128, 3329, 160>("gfx1100_moe_at_threshold", 5, "WARPGRID_Q4_MOE_BM64", 96);
         test_gfx1100_moe_prefill<128, 128, 3329>("gfx1100_nvfp4_prefill_sparse_pool_exact", 5);
-        test_gfx1100_decode_experts();
+        test_gfx1100_expert_copies(false);
+        test_gfx1100_expert_copies(true);
         test_gfx1100_long_qsa();
         test_gfx1100_qsa_wmma();
         test_gfx1100_delta_prefill();
