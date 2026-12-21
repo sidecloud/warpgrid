@@ -5195,6 +5195,45 @@ static void test_gfx1100_projected_conv() {
     });
 }
 
+static void test_gfx1100_dense_prefill() {
+    using B = __hip_bfloat16;
+    constexpr int M = 2048;
+    std::mt19937 rng(218);
+    for (int N : {2048, 12352, 9856}) {
+        const int K = N == 2048 ? 4096 : 2048;
+        PrefillBuffers b;
+        // Two signed taps per token cover all K tiles and the final 64/128 columns.
+        std::vector<B> input(M*K, h_f2bf(0)), weights(N*K);
+        for (int i = 0; i < M; ++i) {
+            input[i*K + i] = h_f2bf(1);
+            input[i*K + K-1-i] = h_f2bf(-2);
+        }
+        for (auto& w : weights) w = h_f2bf(int(rng() % 65) - 32);
+        auto *x = b.upload(input), *w = b.upload(weights), *out = b.alloc<B>(M*N + 256);
+        CHECK_HIP(hipMemset(out, 0xff, (M*N+256)*sizeof(B)));
+        auto project = [&](int m, int n, const B* rows) {
+            return ink::try_qwen4_dense_gfx1100(m, n, K, rows, w, out, nullptr);
+        };
+        check_true("gfx1100_dense_fallback", !project(M-1, N, x) && !project(M, N-1, x) &&
+                   !project(M, N, x+1));
+        bool ok = project(M, N, x);
+        const auto got = b.read(out, M*N);
+        for (int j = 0; j < N && ok; ++j) {
+            const auto* row = weights.data() + j*K;
+            for (int i = 0; i < M; ++i) {
+                const float expected = h_bf2f(row[i]) - 2 * h_bf2f(row[K-1-i]);
+                const float actual = h_bf2f(got[i*N + j]);
+                // Both hipBLAS and WMMA leave small FP32 residuals on cancellation.
+                // Each cancelling term is at most 32. Keep all nonzero sums exact.
+                constexpr float zero_bound = 2 * 32 * FLT_EPSILON;
+                ok &= expected == 0.f ? std::abs(actual) <= zero_bound : actual == expected;
+            }
+        }
+        for (auto u : b.read(reinterpret_cast<uint16_t*>(out + M*N), 256)) ok &= u == 0xffff;
+        check_true("gfx1100_dense_projection_and_tail", ok);
+    }
+}
+
 static void test_gfx1100_delta_prefill() {
     constexpr int N = 2049, S = 32 * 128 * 128;
     PrefillBuffers b;
@@ -8051,6 +8090,7 @@ int main() {
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
         test_gfx1100_qsa_wmma();
+        test_gfx1100_dense_prefill();
         test_gfx1100_delta_prefill();
         test_gfx1100_projected_conv();
         test_gfx1100_decode_kv();

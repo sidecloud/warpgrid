@@ -1,0 +1,107 @@
+// BF16 prefill projections: [2048,K] x [N,K]^T. Each block computes
+// 128 tokens x 256 channels as a 2 x 4 grid of wave32 tiles.
+namespace gfx1100_dense {
+using BF = __hip_bfloat16;
+
+// Eight lanes load a 64-element row. Keep the next four rows per lane
+// in registers while the current tile is consumed from LDS.
+struct Rows { uint4 a, b, c, d; };
+
+template<int K, int Limit = 0>
+__device__ __forceinline__ Rows load(const uint4* src, int row, int col) {
+    auto get = [&](int i) {
+        if constexpr (Limit % 256 != 0)
+            if (i >= Limit) return uint4{};
+        return src[i * (K / 8) + col];
+    };
+    return {get(row), get(row + 32), get(row + 64), get(row + 96)};
+}
+
+__device__ __forceinline__ void stage(uint4 (*tile)[9], int row, int col, Rows x) {
+    tile[row][col] = x.a;
+    tile[row + 32][col] = x.b;
+    tile[row + 64][col] = x.c;
+    tile[row + 96][col] = x.d;
+}
+
+template<int N, int K>
+__global__ void __launch_bounds__(256) project(const uint4* __restrict__ x,
+                                              const uint4* __restrict__ w, BF* __restrict__ out) {
+#if defined(__gfx1100__)
+    using B16 = short __attribute__((ext_vector_type(16)));
+    using Acc = float __attribute__((ext_vector_type(8)));
+    constexpr int columns = (N + 255) / 256;
+    // Schedule eight adjacent token blocks per weight tile for L2 reuse.
+    const int id = blockIdx.x, tid = threadIdx.x;
+    const int m = 128 * (8 * (id / (8 * columns)) + id % 8);
+    const int n = 256 * (id / 8 % columns);
+    const int row = tid / 8, col = tid % 8;
+    const int wave_m = (tid / 128) * 64, wave_n = (tid / 32 % 4) * 64;
+    const int lane = tid % 16, parity = tid / 16 % 2;
+    __shared__ uint4 tile[128 + 256][9]; // pad each row by 16 bytes
+    Acc sum[4][4] = {};
+    Rows input = load<K>(x, m + row, col);
+    Rows lo = load<K, N>(w, n + row, col);
+    Rows hi = load<K, N>(w, n + 128 + row, col);
+#pragma unroll 1
+    for (int k = 0; k < K / 8; k += 8) {
+        __syncthreads();
+        stage(tile, row, col, input);
+        stage(tile, 128 + row, col, lo);
+        stage(tile, 256 + row, col, hi);
+        __syncthreads();
+        if (k + 8 < K / 8) {
+            input = load<K>(x, m + row, k + 8 + col);
+            lo = load<K, N>(w, n + row, k + 8 + col);
+            hi = load<K, N>(w, n + 128 + row, k + 8 + col);
+        }
+#pragma unroll
+        for (int p = 0; p < 8; p += 2) {
+            B16 a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = wave_m + 16*i + lane;
+                const int c = 128 + wave_n + 16*i + lane;
+                const uint4 u[2] = {tile[r][p], tile[r][p+1]};
+                const uint4 v[2] = {tile[c][p], tile[c][p+1]};
+                a[i] = __builtin_bit_cast(B16, u);
+                b[i] = __builtin_bit_cast(B16, v);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    sum[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j], sum[i][j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = n + wave_n + 16*j + lane;
+            if (c >= N) continue;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int r = m + wave_m + 16*i + 2*t + parity;
+                out[r*N + c] = __float2bfloat16(sum[i][j][t]);
+            }
+        }
+#endif
+}
+} // namespace gfx1100_dense
+
+bool try_qwen4_dense_gfx1100(int M, int N, int K, const __hip_bfloat16* x, const __hip_bfloat16* w,
+                            __hip_bfloat16* out, hipStream_t stream) {
+    if (M != 2048 || (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) % alignof(uint4) ||
+        !q4_host_is_gfx1100()) return false;
+    auto launch = [&]<int Channels, int Features>() {
+        const int blocks = (M / 128) * ((Channels + 255) / 256);
+        hipLaunchKernelGGL((gfx1100_dense::project<Channels, Features>), dim3(blocks), dim3(256), 0, stream,
+                           reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(w), out);
+    };
+    if (N == 2048 && K == 4096) launch.template operator()<2048, 4096>();
+    else if (N == 12352 && K == 2048) launch.template operator()<12352, 2048>();
+    else if (N == 9856 && K == 2048) launch.template operator()<9856, 2048>();
+    else return false;
+    return true;
+}

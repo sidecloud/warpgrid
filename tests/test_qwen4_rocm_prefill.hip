@@ -1,5 +1,6 @@
 // Model-level regression for the single-slot gfx1100 streaming prefill path.
 #include "models/qwen4/rocm/model.hpp"
+#include "qwen4_rocm_projection_check.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     setenv("WARPGRID_Q4_PREFILL_CHUNKS", "3", 1);
     ink::Qwen4Model model;
     model.load(argv[1], end + 1, chunk, 1);
+    check_projections(model);
     const bool prefix = ink::Qwen4RocmCacheOptions().prefix_gb > 0;
     if (model.prefill_mega_chunk_size() < 3 * chunk || !model.kv_copy_stream ||
         (prefix ? model.num_snapshots < 2 : model.num_snapshots != 0) ||

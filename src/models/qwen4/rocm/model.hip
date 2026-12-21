@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <stdexcept>
 
@@ -762,6 +763,10 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
             return;
         }
     }
+    if (M >= 256 && try_qwen4_dense_gfx1100(M, N, K, A, B, C, stream)) {
+        Q4_HIP_CHECK(hipGetLastError());
+        return;
+    }
     Q4_HIPBLAS_CHECK(hipblasGemmEx(
         hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
         N, M, K,
@@ -1004,11 +1009,80 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     }
     lm_head_fp8_w = quantize_fp8(lm_head_w, cfg.vocab_size, cfg.hidden_size);
 
+    // Prefill consumes stacked matrices while the single-token kernels
+    // consume their row ranges. On gfx1100 these can share one allocation.
+    struct Projection {
+        std::string name;
+        int rows;
+        __hip_bfloat16*& view;
+        Qwen4Nvfp4Weight* fp4 = nullptr;
+        bool dequantize = false;
+    };
+    size_t shared_projection_bytes = 0;
+    const bool share_projections = mapped_gfx1100 && cold_moe_active && !fast_fp8;
+    auto load_projections = [&](int rows, int width, std::initializer_list<Projection> parts) {
+        using B = __hip_bfloat16;
+        const size_t row_bytes = sizeof(B) * width;
+        const size_t bytes = rows * row_bytes;
+        const bool share = share_projections && rows > 0 &&
+            std::all_of(parts.begin(), parts.end(), [&](const auto& p) { return st.info(p.name).dtype == "BF16"; });
+        if (share) {
+            // Only the base is owned by the model. No individual slices
+            // are registered as separate SafetensorsFile allocations.
+            if (scratch.size() < bytes) scratch.resize(bytes);
+            size_t used = 0;
+            for (const auto& part : parts) {
+                const auto& meta = st.info(part.name);
+                if (meta.shape.size() != 2 || meta.shape[0] != part.rows || meta.shape[1] != width ||
+                    meta.nbytes != part.rows * row_bytes || meta.nbytes > bytes - used)
+                    throw std::runtime_error("Invalid stacked BF16 projection " + part.name);
+                st.pread_slice(part.name, 0, scratch.data() + used, meta.nbytes);
+                used += meta.nbytes;
+            }
+            std::memset(scratch.data() + used, 0, bytes - used);
+            auto* stack = static_cast<B*>(gpu_alloc(bytes));
+            Q4_HIP_CHECK(hipMemcpy(stack, scratch.data(), bytes, hipMemcpyHostToDevice));
+            B* next = stack;
+            for (const auto& part : parts) {
+                part.view = next;
+                next += (size_t)part.rows * width;
+            }
+            shared_projection_bytes += used;
+            return stack;
+        }
+
+        // Mixed formats keep their individual decode weights and scales.
+        for (const auto& part : parts) {
+            if (part.fp4) load_linear_weight(part.name, part.rows, width, part.view, *part.fp4);
+            else if (part.dequantize) part.view = load_or_dequant_bf16(part.name, part.rows, width);
+            else part.view = load_bf16(part.name);
+        }
+        if (!rows) return static_cast<B*>(nullptr);
+        auto* stack = static_cast<B*>(gpu_alloc(bytes));
+        B* next = stack;
+        for (const auto& part : parts) {
+            Q4_HIP_CHECK(hipMemcpy(next, part.view, part.rows * row_bytes, hipMemcpyDeviceToDevice));
+            next += (size_t)part.rows * width;
+        }
+        const size_t padding = bytes - (next - stack) * sizeof(B);
+        if (padding) Q4_HIP_CHECK(hipMemset(next, 0, padding));
+        return stack;
+    };
+
     auto load_hc = [&](const std::string& prefix, bool with_inject) -> Qwen4HCWeights {
         Qwen4HCWeights hc;
         int hc_D_l = cfg.hc_count * cfg.hidden_size;
         hc.hc_norm = load_bf16(prefix + ".hc_norm.weight");
-        load_linear_weight(prefix + ".input_mix_weight_down.weight", cfg.hc_lowrank, hc_D_l, hc.input_mix_weight_down, hc.down_fp4);
+        const int n_pad = (cfg.hc_lowrank + cfg.hc_count + 15) & ~15;
+        if (with_inject) {
+            hc.down_inj_weight = load_projections(n_pad, hc_D_l, {
+                {prefix + ".input_mix_weight_down.weight", cfg.hc_lowrank, hc.input_mix_weight_down, &hc.down_fp4},
+                {prefix + ".block_inject_weight.weight", cfg.hc_count, hc.block_inject_weight, nullptr, true},
+            });
+        } else {
+            load_linear_weight(prefix + ".input_mix_weight_down.weight", cfg.hc_lowrank, hc_D_l,
+                               hc.input_mix_weight_down, hc.down_fp4);
+        }
         load_linear_weight(prefix + ".input_mix_weight_up.weight", hc_D_l, cfg.hc_lowrank, hc.input_mix_weight_up, hc.up_fp4);
         if (qwen4_rocm_supports_chunked_deltanet() && cfg.hc_count == 4 && (cfg.hidden_size % 16) == 0 && (cfg.hc_lowrank % 32) == 0) {
             hc.up_swz_weight = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)hc_D_l * cfg.hc_lowrank));
@@ -1021,18 +1095,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
         if (with_inject) {
-            hc.block_inject_weight = load_or_dequant_bf16(prefix + ".block_inject_weight.weight", cfg.hc_count, hc_D_l);
-            int n_pad = (cfg.hc_lowrank + cfg.hc_count + 15) & ~15;
-            size_t down_elems = (size_t)cfg.hc_lowrank * hc_D_l;
-            size_t inj_elems  = (size_t)cfg.hc_count * hc_D_l;
             size_t pad_elems  = (size_t)n_pad * hc_D_l;
-            hc.down_inj_weight = reinterpret_cast<__hip_bfloat16*>(
-                gpu_alloc(sizeof(__hip_bfloat16) * pad_elems));
-            Q4_HIP_CHECK(hipMemset(hc.down_inj_weight, 0, sizeof(__hip_bfloat16) * pad_elems));
-            Q4_HIP_CHECK(hipMemcpy(hc.down_inj_weight, hc.input_mix_weight_down,
-                                   sizeof(__hip_bfloat16) * down_elems, hipMemcpyDeviceToDevice));
-            Q4_HIP_CHECK(hipMemcpy(hc.down_inj_weight + down_elems, hc.block_inject_weight,
-                                   sizeof(__hip_bfloat16) * inj_elems, hipMemcpyDeviceToDevice));
             if (qwen4_rocm_supports_chunked_deltanet() && (hc_D_l % 512) == 0) {
                 hc.down_inj_swz = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * pad_elems));
                 launch_qwen4_swizzle_bf16_mfma(hc.down_inj_weight, hc.down_inj_swz, n_pad, hc_D_l, stream);
@@ -1190,74 +1253,48 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.lin_A_log = load_bf16(ap + ".A_log");
             lw.lin_dt_bias = load_bf16(ap + ".dt_bias");
             lw.lin_conv1d_w = load_bf16(ap + ".conv1d.weight");
-            load_linear_weight(ap + ".in_proj_qkv.weight", lin_conv_dim_loc, D, lw.lin_in_proj_qkv, lw.lin_qkv_fp4);
-            load_linear_weight(ap + ".in_proj_z.weight", val_dim_loc, D, lw.lin_in_proj_z, lw.lin_z_fp4);
-            lw.lin_in_proj_a = load_bf16(ap + ".in_proj_a.weight");
-            lw.lin_in_proj_b = load_bf16(ap + ".in_proj_b.weight");
+            const bool stack = lin_conv_dim_loc % 8 == 0 && val_dim_loc % 8 == 0 && lin_vh_loc % 8 == 0;
+            const int rows = lin_conv_dim_loc + val_dim_loc + 2 * lin_vh_loc;
+            lw.lin_in_proj_qkvzab = load_projections(stack ? rows : 0, D, {
+                {ap + ".in_proj_qkv.weight", lin_conv_dim_loc, lw.lin_in_proj_qkv, &lw.lin_qkv_fp4},
+                {ap + ".in_proj_z.weight", val_dim_loc, lw.lin_in_proj_z, &lw.lin_z_fp4},
+                {ap + ".in_proj_a.weight", lin_vh_loc, lw.lin_in_proj_a},
+                {ap + ".in_proj_b.weight", lin_vh_loc, lw.lin_in_proj_b},
+            });
             lw.lin_norm_w = load_bf16(ap + ".norm.weight");
             load_linear_weight(ap + ".out_proj.weight", D, val_dim_loc, lw.lin_out_proj, lw.lin_out_fp4);
-            if ((lin_conv_dim_loc % 8) == 0 && (val_dim_loc % 8) == 0 && (lin_vh_loc % 8) == 0) {
-                size_t n_tot = (size_t)lin_conv_dim_loc + val_dim_loc + 2 * lin_vh_loc;
-                lw.lin_in_proj_qkvzab = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * n_tot * D));
-                size_t off = 0;
-                Q4_HIP_CHECK(hipMemcpy(lw.lin_in_proj_qkvzab + off, lw.lin_in_proj_qkv, sizeof(__hip_bfloat16) * (size_t)lin_conv_dim_loc * D, hipMemcpyDeviceToDevice));
-                off += (size_t)lin_conv_dim_loc * D;
-                Q4_HIP_CHECK(hipMemcpy(lw.lin_in_proj_qkvzab + off, lw.lin_in_proj_z, sizeof(__hip_bfloat16) * (size_t)val_dim_loc * D, hipMemcpyDeviceToDevice));
-                off += (size_t)val_dim_loc * D;
-                Q4_HIP_CHECK(hipMemcpy(lw.lin_in_proj_qkvzab + off, lw.lin_in_proj_a, sizeof(__hip_bfloat16) * (size_t)lin_vh_loc * D, hipMemcpyDeviceToDevice));
-                off += (size_t)lin_vh_loc * D;
-                Q4_HIP_CHECK(hipMemcpy(lw.lin_in_proj_qkvzab + off, lw.lin_in_proj_b, sizeof(__hip_bfloat16) * (size_t)lin_vh_loc * D, hipMemcpyDeviceToDevice));
-                lw.lin_qkvzab_fp8 = quantize_fp8(lw.lin_in_proj_qkvzab, (int)n_tot, D);
-            }
+            if (stack) lw.lin_qkvzab_fp8 = quantize_fp8(lw.lin_in_proj_qkvzab, rows, D);
             lw.lin_out_fp8_w = quantize_fp8(lw.lin_out_proj, D, val_dim_loc);
         } else {
             std::string ap = lp + ".self_attn";
             int idx_qk_dim_l = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
-            load_linear_weight(ap + ".q_proj.weight", q_dim_loc * 2, D, lw.attn_q_proj, lw.attn_q_fp4);
-            load_linear_weight(ap + ".k_proj.weight", kv_dim_loc, D, lw.attn_k_proj, lw.attn_k_fp4);
-            load_linear_weight(ap + ".v_proj.weight", kv_dim_loc, D, lw.attn_v_proj, lw.attn_v_fp4);
+            const bool stack = (2 * q_dim_loc) % 8 == 0 && kv_dim_loc % 8 == 0 && idx_qk_dim_l % 8 == 0;
+            const int rows = 2 * q_dim_loc + 2 * kv_dim_loc + idx_qk_dim_l;
+            lw.attn_qkvi_proj = load_projections(stack ? rows : 0, D, {
+                {ap + ".q_proj.weight", 2 * q_dim_loc, lw.attn_q_proj, &lw.attn_q_fp4},
+                {ap + ".k_proj.weight", kv_dim_loc, lw.attn_k_proj, &lw.attn_k_fp4},
+                {ap + ".v_proj.weight", kv_dim_loc, lw.attn_v_proj, &lw.attn_v_fp4},
+                {ap + ".indexer.index_qk_proj.weight", idx_qk_dim_l, lw.idx_qk_proj, &lw.idx_qk_fp4},
+            });
             load_linear_weight(ap + ".o_proj.weight", D, q_dim_loc, lw.attn_o_proj, lw.attn_o_fp4);
             lw.attn_q_norm = load_bf16(ap + ".q_norm.weight");
             lw.attn_k_norm = load_bf16(ap + ".k_norm.weight");
-            load_linear_weight(ap + ".indexer.index_qk_proj.weight", idx_qk_dim_l, D, lw.idx_qk_proj, lw.idx_qk_fp4);
             lw.idx_q_norm = load_bf16(ap + ".indexer.q_layernorm.weight");
             lw.idx_k_norm = load_bf16(ap + ".indexer.k_layernorm.weight");
-            if (((q_dim_loc * 2) % 8) == 0 && (kv_dim_loc % 8) == 0 && (idx_qk_dim_l % 8) == 0) {
-                size_t n_tot = (size_t)q_dim_loc * 2 + 2 * kv_dim_loc + idx_qk_dim_l;
-                lw.attn_qkvi_proj = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * n_tot * D));
-                size_t off = 0;
-                Q4_HIP_CHECK(hipMemcpy(lw.attn_qkvi_proj + off, lw.attn_q_proj, sizeof(__hip_bfloat16) * (size_t)q_dim_loc * 2 * D, hipMemcpyDeviceToDevice));
-                off += (size_t)q_dim_loc * 2 * D;
-                Q4_HIP_CHECK(hipMemcpy(lw.attn_qkvi_proj + off, lw.attn_k_proj, sizeof(__hip_bfloat16) * (size_t)kv_dim_loc * D, hipMemcpyDeviceToDevice));
-                off += (size_t)kv_dim_loc * D;
-                Q4_HIP_CHECK(hipMemcpy(lw.attn_qkvi_proj + off, lw.attn_v_proj, sizeof(__hip_bfloat16) * (size_t)kv_dim_loc * D, hipMemcpyDeviceToDevice));
-                off += (size_t)kv_dim_loc * D;
-                Q4_HIP_CHECK(hipMemcpy(lw.attn_qkvi_proj + off, lw.idx_qk_proj, sizeof(__hip_bfloat16) * (size_t)idx_qk_dim_l * D, hipMemcpyDeviceToDevice));
-                lw.attn_qkvi_fp8 = quantize_fp8(lw.attn_qkvi_proj, (int)n_tot, D);
-            }
+            if (stack) lw.attn_qkvi_fp8 = quantize_fp8(lw.attn_qkvi_proj, rows, D);
             lw.attn_o_fp8_w = quantize_fp8(lw.attn_o_proj, D, q_dim_loc);
         }
 
         std::string mp = lp + ".mlp";
-        lw.moe_gate = load_bf16(mp + ".gate.weight");
-        load_linear_weight(mp + ".shared_expert.gate_proj.weight", sh_inter_loc, D, lw.shared_gate_proj, lw.shared_gate_fp4);
-        load_linear_weight(mp + ".shared_expert.up_proj.weight", sh_inter_loc, D, lw.shared_up_proj, lw.shared_up_fp4);
+        const int n_pad = (E + 2 * sh_inter_loc + 1 + 15) & ~15;
+        lw.shared_gu_glogit = load_projections(n_pad, D, {
+            {mp + ".gate.weight", E, lw.moe_gate},
+            {mp + ".shared_expert.gate_proj.weight", sh_inter_loc, lw.shared_gate_proj, &lw.shared_gate_fp4},
+            {mp + ".shared_expert.up_proj.weight", sh_inter_loc, lw.shared_up_proj, &lw.shared_up_fp4},
+            {mp + ".shared_expert_gate.weight", 1, lw.shared_expert_gate},
+        });
         load_linear_weight(mp + ".shared_expert.down_proj.weight", D, sh_inter_loc, lw.shared_down_proj, lw.shared_down_fp4);
-        lw.shared_expert_gate = load_bf16(mp + ".shared_expert_gate.weight");
-        {
-            int n_pad = (E + 2 * sh_inter_loc + 1 + 15) & ~15;
-            lw.shared_gu_glogit = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)n_pad * D));
-            Q4_HIP_CHECK(hipMemset(lw.shared_gu_glogit, 0, sizeof(__hip_bfloat16) * (size_t)n_pad * D));
-            size_t off = 0;
-            Q4_HIP_CHECK(hipMemcpy(lw.shared_gu_glogit + off, lw.moe_gate, sizeof(__hip_bfloat16) * (size_t)E * D, hipMemcpyDeviceToDevice));
-            off += (size_t)E * D;
-            Q4_HIP_CHECK(hipMemcpy(lw.shared_gu_glogit + off, lw.shared_gate_proj, sizeof(__hip_bfloat16) * (size_t)sh_inter_loc * D, hipMemcpyDeviceToDevice));
-            off += (size_t)sh_inter_loc * D;
-            Q4_HIP_CHECK(hipMemcpy(lw.shared_gu_glogit + off, lw.shared_up_proj, sizeof(__hip_bfloat16) * (size_t)sh_inter_loc * D, hipMemcpyDeviceToDevice));
-            off += (size_t)sh_inter_loc * D;
-            Q4_HIP_CHECK(hipMemcpy(lw.shared_gu_glogit + off, lw.shared_expert_gate, sizeof(__hip_bfloat16) * (size_t)D, hipMemcpyDeviceToDevice));
-            lw.shared_gu_glogit_fp8 = quantize_fp8(lw.shared_gu_glogit, n_pad, D);
-        }
+        lw.shared_gu_glogit_fp8 = quantize_fp8(lw.shared_gu_glogit, n_pad, D);
 
         lw.moe_is_fp8 = moe_is_fp8;
         const char* moe_sc_suf = lw.moe_is_fp8 ? ".weight_scale_inv" : ".weight_scale";
@@ -1353,6 +1390,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
     }
+
+    if (shared_projection_bytes)
+        fprintf(stderr, "[warpgrid-qwen4-rocm] Shared BF16 projections on gfx1100 save %.1f MiB of VRAM\n",
+                shared_projection_bytes / 1048576.0);
 
     // Cold-MoE pool allocation: shared across all MoE layers, contiguous [S slots].
     // Default 4096 slots (~6.75 GiB): measured 34.4 vs 25.6 tok/s decode at
@@ -1950,7 +1991,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             sha.update(tag, sizeof(tag) - 1);
             if (gfx1100) {
                 // WMMA prefill changes both recurrent state and cached KV rows.
-                const char prefill_tag[] = "GFX1100-WMMA-PREFILL-V1";
+                const char prefill_tag[] = "GFX1100-WMMA-PREFILL-V2";
                 sha.update(prefill_tag, sizeof(prefill_tag) - 1);
             }
             auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };
