@@ -373,6 +373,26 @@ struct Qwen4BoundarySnapshot {
     std::vector<__hip_bfloat16*> df2_v_cache;
 };
 
+// Native one-layer head. Only the K/V and QSA history belong to the
+// draft model. The target supplies the hidden rows at commit boundaries.
+struct Qwen4MtpRocm {
+    bool enabled = false;
+    bool fast_verify = false;
+    Qwen4LayerWeights layer;
+    Qwen4HCWeights mixer;
+    __hip_bfloat16 *fc_embedding = nullptr, *fc_hidden = nullptr;
+    __hip_bfloat16 *norm_embedding = nullptr, *norm_hidden = nullptr;
+    __hip_bfloat16 *gate_up = nullptr, *down = nullptr;
+    __hip_bfloat16 *k = nullptr, *v = nullptr, *comp = nullptr, *tail = nullptr;
+    __hip_bfloat16 *last = nullptr, *verified = nullptr;
+    std::vector<int32_t> draft_ids;
+    __hip_bfloat16* draft_head = nullptr;
+    uint32_t *draft_i8 = nullptr, *input_i8 = nullptr;
+    float *draft_scale = nullptr, *input_scale = nullptr;
+    int position = -1, verify_start = -1;
+    int32_t pending_anchor = -1;
+};
+
 class Qwen4Model {
 public:
     Qwen4Config cfg;
@@ -625,6 +645,7 @@ public:
 
     // DFlash2 drafter + aux taps + batched pointer tables
     Qwen4DFlash2Rocm df2;
+    Qwen4MtpRocm mtp;
     __hip_bfloat16* d_aux_taps = nullptr;
     int max_batch_logits = 8;
     int32_t* d_batch_pos = nullptr;
@@ -777,6 +798,9 @@ public:
     } prof;
 
 private:
+    void load_mtp(std::vector<uint8_t>& scratch);
+    void mtp_append(const __hip_bfloat16* hidden, const int32_t* ids, int n, int start);
+    int32_t mtp_step(const __hip_bfloat16* hidden, const int32_t* ids, int n, int pos, bool propose);
     void* gpu_alloc(size_t bytes);
     void* hicache_host_alloc(size_t bytes);
     Qwen4Nvfp4Weight quantize_nvfp4(const __hip_bfloat16* w_bf16, int N, int K);
