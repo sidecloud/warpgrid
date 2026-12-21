@@ -5055,6 +5055,51 @@ static void check_prefill_variants(const char* option, const char* name, Run run
     check_true(name, !ref.empty() && got == ref);
 }
 
+static void test_gfx1100_shared_prefill() {
+    // Permutation matrices select different input columns for gate and
+    // up. The unfused SwiGLU gives a full reference without hipBLASLt.
+    constexpr int T = 2048, D = 2048, I = 512;
+    using B = __hip_bfloat16;
+    PrefillBuffers b;
+    std::mt19937 rng(913);
+    std::vector<B> x(T * D), gate(I * D, h_f2bf(0)), up(I * D, h_f2bf(0)), down(D * I, h_f2bf(0));
+    std::vector<B> g(T * I), u(T * I);
+    for (auto& v : x) v = h_f2bf((int(rng() % 255) + 1) / 128.f);
+    for (int j = 0; j < I; ++j) {
+        gate[j * D + 4 * j] = h_f2bf(1);
+        up[j * D + D - 1 - 4 * j] = h_f2bf(1);
+        for (int i = 0; i < T; ++i) {
+            g[i * I + j] = x[i * D + 4 * j];
+            u[i * I + j] = x[i * D + D - 1 - 4 * j];
+        }
+    }
+    for (int j = 0; j < D; ++j) down[j * I + (j * 13) % I] = h_f2bf(1);
+    auto* ref = b.alloc<B>(T * I);
+    ink::launch_qwen4_swiglu(b.upload(g), b.upload(u), ref, T * I, nullptr);
+    auto* act = b.alloc<B>(T * I);
+    auto* out = b.alloc<B>(T * D);
+    auto* dx = b.upload(x);
+    auto* wg = b.upload(gate);
+    auto* wu = b.upload(up);
+    auto* wd = b.upload(down);
+    auto run = [&](int rows) {
+        return ink::try_qwen4_shared_prefill_gfx1100(dx, wg, wu, wd, act, out, rows, D, I, nullptr);
+    };
+    check_true("gfx1100_shared_prefill_tail_fallback", !run(T - 1));
+    check_prefill_variants("WARPGRID_Q4_WMMA_FAST", "gfx1100_shared_prefill_exact", [&](int fill) {
+        CHECK_HIP(hipMemset(out, fill, T * D * sizeof(B)));
+        const bool dispatched = run(T);
+        if (dispatched != (fill == 0xa5)) return std::vector<uint16_t>{};
+        if (dispatched) return b.read(reinterpret_cast<uint16_t*>(out), T * D);
+        auto values = b.read(reinterpret_cast<uint16_t*>(ref), T * I);
+        std::vector<uint16_t> expected(T * D);
+        for (int i = 0; i < T; ++i)
+            for (int j = 0; j < D; ++j)
+                expected[i * D + j] = values[i * I + (j * 13) % I];
+        return expected;
+    });
+}
+
 template<int D, int I, int E, int T = 65>
 static void test_gfx1100_moe_prefill(const char* name, int active_experts,
                                      const char* option = "WARPGRID_Q4_WMMA_FAST", int default_bm = 0) {
@@ -8054,6 +8099,7 @@ int main() {
     test_wave4_fused_kernels();
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
+        test_gfx1100_shared_prefill();
         test_gfx1100_moe_prefill<2048, 512, 11>("gfx1100_nvfp4_prefill_bm32_exact", 0);
         test_gfx1100_moe_prefill<2048, 512, 11, 193>("gfx1100_nvfp4_prefill_bm64_exact", 5, "WARPGRID_Q4_MOE_BM64");
         test_gfx1100_moe_prefill<2048, 512, 11, 193>("gfx1100_nvfp4_prefill_bm96_exact", 5, "WARPGRID_Q4_MOE_BM64", 96);

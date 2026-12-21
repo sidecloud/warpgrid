@@ -1068,6 +1068,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const size_t down_w_one = moe_is_fp8 ? ((size_t)D * (size_t)inter) : ((size_t)D * (inter / 2));
     const size_t down_sc_one = moe_is_fp8 ? (fp8_d_blk * fp8_inter_blk * sizeof(float)) : ((size_t)D * (inter / 16));
 
+    // Opt in separately from the attention window. Grouping needs more
+    // scratch and is only validated for the single-slot gfx1100 model.
+    moe_prefill_chunks = 1;
+    const char* batch = std::getenv("WARPGRID_Q4_MOE_PREFILL_CHUNKS");
+    if (batch && cold_moe_active && mapped_gfx1100 && !moe_is_fp8 && !fast_fp8 &&
+        max_batch_tokens == 2048 && max_seq_len >= 2 * max_batch_tokens &&
+        D == 2048 && inter == 512 && sh_inter_loc == 512 && cfg.num_experts_per_tok == 8 &&
+        cfg.hc_count == 4 && cfg.ple_layer_ids.size() <= 1 && dflash2_dir.empty()) {
+        if (!std::strcmp(batch, "2")) moe_prefill_chunks = 2;
+        if (!std::strcmp(batch, "4")) moe_prefill_chunks = 4;
+    }
+    const size_t moe_rows = (size_t)max_batch_tokens * moe_prefill_chunks;
+    const size_t routes = moe_rows * cfg.num_experts_per_tok;
+
     // Cold-MoE: skip the full host staging vectors (~128 MB/layer) entirely.
     std::vector<uint8_t> h_wg, h_wg_sc, h_wu, h_wu_sc, h_wd, h_wd_sc;
     std::vector<float>   h_wg_gs, h_wu_gs, h_wd_gs;
@@ -1356,20 +1370,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
     }
-
-    // Opt in separately from the attention window. Grouping needs more
-    // scratch and is only validated for the single-slot gfx1100 model.
-    moe_prefill_chunks = 1;
-    const char* batch = std::getenv("WARPGRID_Q4_MOE_PREFILL_CHUNKS");
-    if (batch && cold_moe_active && mapped_gfx1100 && !moe_is_fp8 && !fast_fp8 &&
-        max_batch_tokens == 2048 && max_seq_len >= 2 * max_batch_tokens &&
-        D == 2048 && inter == 512 && sh_inter_loc == 512 && cfg.num_experts_per_tok == 8 &&
-        cfg.hc_count == 4 && cfg.ple_layer_ids.size() <= 1 && dflash2_dir.empty()) {
-        if (!std::strcmp(batch, "2")) moe_prefill_chunks = 2;
-        if (!std::strcmp(batch, "4")) moe_prefill_chunks = 4;
-    }
-    const size_t moe_rows = (size_t)max_batch_tokens * moe_prefill_chunks;
-    const size_t routes = moe_rows * cfg.num_experts_per_tok;
 
     // Cold-MoE pool allocation: shared across all MoE layers, contiguous [S slots].
     // Default 4096 slots (~6.75 GiB): measured 34.4 vs 25.6 tok/s decode at
@@ -3694,10 +3694,14 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                         d_shared_gate, lw.shared_down_proj, d_shared_glogit, output,
                         T, D, sh_inter, stream);
                 } else {
-                    linear_proj(T, sh_inter, D, input, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
-                    linear_proj(T, sh_inter, D, input, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
-                    launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
-                    linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
+                    if (moe_prefill_chunks == 1 || !try_qwen4_shared_prefill_gfx1100(
+                            input, lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj,
+                            d_shared_gate, d_shared_out, T, D, sh_inter, stream)) {
+                        linear_proj(T, sh_inter, D, input, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+                        linear_proj(T, sh_inter, D, input, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+                        launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
+                        linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
+                    }
                     gemm_bf16(T, 1, D, input, lw.shared_expert_gate, d_shared_glogit);
                     launch_qwen4_add_gated_shared(output, d_shared_out, d_shared_glogit, T, D, stream);
                 }
