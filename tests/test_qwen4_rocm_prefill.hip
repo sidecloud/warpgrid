@@ -74,6 +74,8 @@ int main(int argc, char** argv) {
     const auto copy_stream = model.kv_copy_stream;
     model.kv_copy_stream = nullptr;
     model.kv_gather = false;
+    const bool mapped_experts = model.expert_gather;
+    model.expert_gather = false;
     auto configure = [](const char* mode) {
         for (const char* key : {"WARPGRID_Q4_WMMA_FAST", "WARPGRID_Q4_QSA_TILED",
                                 "WARPGRID_Q4_PROJECTED_CONV"})
@@ -82,10 +84,22 @@ int main(int argc, char** argv) {
     unsetenv("WARPGRID_Q4_MOE_BM64");
     configure("0");
     const auto ref = run(chunk);
+    if (model.cold_lru.prefetches() || model.cold_lru.prefetch_hits()) {
+        std::fprintf(stderr, "FAIL expert prefetch during single-chunk DMA reference\n");
+        return 1;
+    }
     model.kv_copy_stream = copy_stream;
     model.kv_gather = true;
+    model.expert_gather = mapped_experts;
     configure("1");
     const auto got = run(model.prefill_mega_chunk_size());
+    const char* ahead = std::getenv("WARPGRID_Q4_EXPERT_PREFETCH");
+    const bool expect_prefetch = mapped_experts && (!ahead || std::atoi(ahead));
+    if (expect_prefetch != (model.cold_lru.prefetches() > 0) ||
+        expect_prefetch != (model.cold_lru.prefetch_hits() > 0)) {
+        std::fprintf(stderr, "FAIL unexpected expert prefetch activity during layer-major prefill\n");
+        return 1;
+    }
     if (got.size() != 3u * model.cfg.vocab_size || got.size() != ref.size()) return 1;
     for (size_t i = 0; i < got.size(); ++i) {
         if (!std::isfinite(got[i]) || std::memcmp(&got[i], &ref[i], sizeof(float))) {
@@ -113,7 +127,13 @@ int main(int argc, char** argv) {
     model.reset_cache();
     model.forward_logits(tokens.data() + 31, 3 * chunk, 0, actual);
     model.restore_boundary_snapshot(0, 1);
+    const auto copies = model.cold_lru.prefetches();
     model.forward_logits(tokens.data() + 3 * chunk, 64, 3 * chunk, actual);
+    // A short append can consume an existing prefetched slot, but must not start another copy.
+    if (model.cold_lru.prefetches() != copies) {
+        std::fprintf(stderr, "FAIL stale expert stage after prefix restore\n");
+        return 1;
+    }
     if (actual.size() != expected.size() || expected.size() != (size_t)model.cfg.vocab_size ||
         std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float))) {
         std::fprintf(stderr, "FAIL streamed prefix restoration\n");

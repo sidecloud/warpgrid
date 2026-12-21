@@ -6822,6 +6822,17 @@ __global__ void qwen4_moe_nvfp4_down_gfx950_kernel(
 #include "moe_wmma_gfx11.hiph"
 #include "moe_prefill_gfx1100.hiph"
 
+void launch_qwen4_expert_prefetch_gfx1100(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                         size_t weight_bytes, size_t scale_bytes, hipStream_t stream) {
+    constexpr size_t step = 256 * sizeof(uint4);
+    if (!count) return;
+    if (count < 0 || count > Qwen4ExpertBatch::capacity || !weight_bytes || !scale_bytes ||
+        (weight_bytes | scale_bytes) % step || !q4_host_is_gfx1100())
+        throw std::invalid_argument("invalid gfx1100 expert prefetch launch");
+    hipLaunchKernelGGL(gfx1100_moe::prefetch, dim3(1, 3, count), dim3(64), 0, stream,
+                       batch, pool, int(weight_bytes / sizeof(uint4)), int(scale_bytes / sizeof(uint4)));
+}
+
 void launch_qwen4_moe_nvfp4_prefill(
     const __hip_bfloat16* x,
     const int32_t* topk_ids, const float* topk_weights,

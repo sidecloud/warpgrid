@@ -2,6 +2,32 @@
 namespace gfx1100_moe {
 constexpr int prefill_rows = 96;
 
+// Limit background PCIe reads to two waves per projection per expert.
+// A full-width gather can occupy the CUs needed by the current layer.
+__global__ __launch_bounds__(64) void prefetch(
+    Qwen4ExpertBatch batch, Qwen4ExpertPool pool, int weights, int scales) {
+#if defined(__gfx1100__)
+    const auto entry = batch.entries[blockIdx.z];
+    const int p = blockIdx.y;
+    const auto* src = reinterpret_cast<const uint4*>(entry.src);
+    const auto* proj = src + p * (weights + scales);
+    auto copy = [&](const uint4* __restrict__ in, uint4* __restrict__ out, int n) {
+        // Four independent vector reads per lane hide host memory latency.
+        for (int i = threadIdx.x; i < n; i += 256) {
+            const uint4 a = in[i], b = in[i + 64], c = in[i + 128], d = in[i + 192];
+            out[i] = a;
+            out[i + 64] = b;
+            out[i + 128] = c;
+            out[i + 192] = d;
+        }
+    };
+    copy(proj, reinterpret_cast<uint4*>(pool.weights[p]) + size_t(entry.slot) * weights, weights);
+    copy(proj + weights, reinterpret_cast<uint4*>(pool.scales[p]) + size_t(entry.slot) * scales, scales);
+    if (!threadIdx.x)
+        pool.globals[p][entry.slot] = reinterpret_cast<const float*>(src + 3 * (weights + scales))[p];
+#endif
+}
+
 struct Fragment16 { uint4 lo, hi; };
 
 __device__ __forceinline__ q4_s16x16_t read_fragment(const uint4* p) {

@@ -485,6 +485,8 @@ Qwen4Model::~Qwen4Model() {
         (void)hipStreamSynchronize(kv_copy_stream);
         (void)hipStreamDestroy(kv_copy_stream);
     }
+    if (expert_slots_free) (void)hipEventDestroy(expert_slots_free);
+    if (expert_prefetch_ready) (void)hipEventDestroy(expert_prefetch_ready);
     if (kv_stage_free) (void)hipEventDestroy(kv_stage_free);
     if (kv_stage_ready) (void)hipEventDestroy(kv_stage_ready);
     for (int i = 0; i < kColdPinRing; ++i) {
@@ -816,6 +818,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const Qwen4RocmCacheOptions cache;
     kv_stream = cache.stream;
     // L2 host tier: routed experts cached in host RAM after first touch.
+    double eff_avail_gib = 0.0;
     // Explicit WARPGRID_Q4_COLD_RAM_TIER=0/1 wins; otherwise `--ram-budget > 0`
     // or `WARPGRID_Q4_COLD_RAM_GB > 0` enables the tier even on <25 GiB hosts,
     // matching CUDA, and hosts with >=25 GiB available (after subtracting
@@ -834,7 +837,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const size_t kv_host_bytes = Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(
             cfg, max_seq_len, max_slots, kv_stream);
         const double kv_host_gib = static_cast<double>(kv_host_bytes) / (1024.0 * 1024.0 * 1024.0);
-        const double eff_avail_gib = std::max(0.0, avail_gib - kv_host_gib);
+        eff_avail_gib = std::max(0.0, avail_gib - kv_host_gib);
         const double env_ram_gb = Qwen4ColdExpertStageLayout::parse_positive_gb_env(
             std::getenv("WARPGRID_Q4_COLD_RAM_GB"));
         cold_ram_tier = Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(
@@ -1392,7 +1395,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             cold_pool_slots, pool_budget_gb, cold_stage_layout.raw_bytes,
             total_experts, 4096, cfg.num_experts, max_pool_bytes);
         const size_t S = static_cast<size_t>(cold_pool_slots);
-        cold_lru.init(cold_pool_slots, cfg.num_experts);
+        cold_lru.init(cold_pool_slots, cfg.num_experts, mapped_gfx1100);
         pool_w_gate    = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_w_one));
         pool_w_gate_sc = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_sc_one));
         pool_w_gate_gs = reinterpret_cast<float*>(gpu_alloc(S * sizeof(float)));
@@ -1424,13 +1427,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (env_ram_gb > 0.0) eff_ram_gb = env_ram_gb;
             const int ram_slots = Qwen4ColdExpertStageLayout::plan_ram_tier_slots(
                 true, eff_ram_gb, cold_stage_layout.raw_bytes, total_experts);
-            const char* gather_env = std::getenv("WARPGRID_Q4_EXPERT_GATHER");
+            // Only pin a complete direct-mapped tier that fits alongside streamed KV.
             const size_t bytes = static_cast<size_t>(total_experts) * cold_stage_layout.aligned_bytes;
-            if (gather_env && std::atoi(gather_env) != 0 && ram_slots == total_experts &&
-                (eff_ram_gb <= 0 || bytes <= eff_ram_gb * 1073741824.0) &&
-                max_slots == 1 && prop.canMapHostMemory && prop.warpSize == 32 &&
-                std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
-                (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':') &&
+            const double pinned_gib = static_cast<double>(bytes) / 1073741824.0;
+            const char* gather_env = std::getenv("WARPGRID_Q4_EXPERT_GATHER");
+            const bool allow_gather = gather_env ? std::atoi(gather_env) != 0 : !moe_is_fp8;
+            if (allow_gather && mapped_gfx1100 && ram_slots == total_experts && pinned_gib <= eff_avail_gib &&
+                (eff_ram_gb <= 0 || pinned_gib <= eff_ram_gb) &&
                 cfg.num_experts_per_tok <= Qwen4ExpertBatch::capacity &&
                 gate_w_one == down_w_one && gate_sc_one == down_sc_one &&
                 (gate_w_one | gate_sc_one) % 16 == 0) {
@@ -2023,6 +2026,19 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     prefill_window, max_batch_tokens, extra * row_bytes / 1048576.0);
         }
     }
+    // The active layer must still fit while the next layer's slots are pinned.
+    const char* ahead = std::getenv("WARPGRID_Q4_EXPERT_PREFETCH");
+    expert_prefetch = expert_gather && !moe_is_fp8 && cold_pool_slots >= 2 * cfg.num_experts &&
+                      max_batch_tokens == 2048 && prefill_window >= 3 * max_batch_tokens &&
+                      (cold_stage_layout.gate_w_bytes | cold_stage_layout.gate_sc_bytes) % 4096 == 0 &&
+                      (!ahead || std::atoi(ahead));
+    if (expert_prefetch) {
+        Q4_HIP_CHECK(hipEventCreateWithFlags(&expert_slots_free, hipEventDisableTiming));
+        Q4_HIP_CHECK(hipEventCreateWithFlags(&expert_prefetch_ready, hipEventDisableTiming));
+        fprintf(stderr, "[warpgrid-qwen4-rocm] Prefill expert prefetch enabled on gfx1100\n");
+    }
+    // On rotational storage, read the table sequentially before the first
+    // random gather. Reuse the host staging buffer and the OS page cache.
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     load_time_s = load_s;
     gpu_name = prop.name;
@@ -2053,8 +2069,8 @@ void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
     if (!cold_moe_active) return;
     cm.total_expert_calls = cold_lru.hits() + cold_lru.misses();
     cm.vram_hits = cold_lru.hits();
-    cm.pcie_streams = cold_lru.misses();
-    cm.vram_promotions = cold_lru.misses();
+    cm.pcie_streams = cold_lru.misses() + cold_lru.prefetches();
+    cm.vram_promotions = cm.pcie_streams;
     cm.ram_lru_misses = cold_ram_misses;
     cm.lfu_decays = cold_lru.lfu_decays();
     cm.nvme_bytes_read = cold_nvme_bytes_read;
@@ -2740,6 +2756,12 @@ void Qwen4Model::upload_cold_stage_to_pool(int slot, const uint8_t* stage, hipSt
                                 sizeof(float), hipMemcpyHostToDevice, h2d_s));
 }
 
+static Qwen4ExpertPool q4_expert_pool(const Qwen4Model& m) {
+    return {{m.pool_w_gate, m.pool_w_up, m.pool_w_down},
+            {m.pool_w_gate_sc, m.pool_w_up_sc, m.pool_w_down_sc},
+            {m.pool_w_gate_gs, m.pool_w_up_gs, m.pool_w_down_gs}};
+}
+
 // Stage routed experts for one MoE layer forward:
 //   1. D2H the router output (d_topk_ids_in, produced on this stream) and sync.
 //   2. Reserve pool slots via Qwen4ColdExpertLru (ink::expert_victim) and pin.
@@ -2816,35 +2838,49 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
     //    replace_expert_slot onto the 32-slot pinned async DMA ring.
     double batch_pread_ms = 0.0, batch_upload_ms = 0.0;
     long batch_misses = 0;
-    if (T == 1 && expert_gather && d_cold_ram && !cold_misses.empty() &&
-        cold_misses.size() <= Qwen4ExpertBatch::capacity) {
-        Qwen4ExpertBatch batch{};
-        for (size_t i = 0; i < cold_misses.size(); ++i) {
-            const auto [eid, slot] = cold_misses[i];
-            const int gid = lw.cold_layer_base + eid;
-            bool hit = false;
-            const auto stats = cold_ram.ensure_direct(gid, lw.cold_experts[eid], hit);
-            cold_nvme_bytes_read += stats.file_bytes;
-            if (!hit) ++cold_ram_misses;
-            batch.entries[i] = {d_cold_ram + static_cast<size_t>(gid) * cold_stage_layout.aligned_bytes, slot};
+    const bool mapped_experts = expert_gather && d_cold_ram && !cold_misses.empty();
+    const bool gather_decode = T == 1 &&
+                               cold_misses.size() <= Qwen4ExpertBatch::capacity;
+    // Prefill may need all 256 experts. Keep the parallel read queue for
+    // cold files. Once resident, mapped records are immutable across waves.
+    const bool gather_prefill = mapped_experts && !lw.moe_is_fp8 && T >= 32 &&
+        std::all_of(cold_misses.begin(), cold_misses.end(), [&](const auto& miss) {
+            const int gid = lw.cold_layer_base + miss.first;
+            return cold_ram.slot_owner(gid) == gid;
+        });
+    if (mapped_experts && (gather_decode || gather_prefill)) {
+        const auto pool = q4_expert_pool(*this);
+        for (size_t first = 0; first < cold_misses.size(); first += Qwen4ExpertBatch::capacity) {
+            const size_t count = std::min<size_t>(Qwen4ExpertBatch::capacity, cold_misses.size() - first);
+            Qwen4ExpertBatch batch{};
+            for (size_t i = 0; i < count; ++i) {
+                const auto [eid, slot] = cold_misses[first + i];
+                const int gid = lw.cold_layer_base + eid;
+                bool hit = false;
+                const auto stats = cold_ram.ensure_direct(gid, lw.cold_experts[eid], hit);
+                cold_nvme_bytes_read += stats.file_bytes;
+                if (!hit) ++cold_ram_misses;
+                batch.entries[i] = {d_cold_ram + static_cast<size_t>(gid) * cold_stage_layout.aligned_bytes, slot};
+            }
+            const auto launch = cold_trace ? std::chrono::steady_clock::now() : t_prep1;
+            launch_qwen4_expert_gather(batch, static_cast<int>(count), pool,
+                                       cold_stage_layout.gate_w_bytes, cold_stage_layout.gate_sc_bytes, stream);
+            Q4_HIP_CHECK(hipGetLastError());
+            // Publish only this batch, in original eviction order. The next
+            // stage and all consumers use the same compute stream.
+            for (size_t i = 0; i < count; ++i) {
+                const auto [eid, slot] = cold_misses[first + i];
+                cold_lru.install_miss(layer_id, eid, slot, [] {});
+            }
+            if (cold_trace) {
+                batch_upload_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - launch).count();
+                batch_misses += count;
+            }
         }
-        const Qwen4ExpertPool pool{{pool_w_gate, pool_w_up, pool_w_down},
-                                   {pool_w_gate_sc, pool_w_up_sc, pool_w_down_sc},
-                                   {pool_w_gate_gs, pool_w_up_gs, pool_w_down_gs}};
-        const auto launch = cold_trace ? std::chrono::steady_clock::now() : t_prep1;
-        launch_qwen4_expert_gather(batch, static_cast<int>(cold_misses.size()), pool,
-                                   cold_stage_layout.gate_w_bytes, cold_stage_layout.gate_sc_bytes, stream);
-        Q4_HIP_CHECK(hipGetLastError());
-        // Publish only after the entire batch has been enqueued. Consumers
-        // run on this same stream and cannot observe partially copied slots.
-        for (const auto& [eid, slot] : cold_misses)
-            cold_lru.install_miss(layer_id, eid, slot, [] {});
-        if (cold_trace) {
-            batch_pread_ms = std::chrono::duration<double, std::milli>(launch - t_prep1).count();
-            batch_upload_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - launch).count();
-            batch_misses = static_cast<long>(cold_misses.size());
-        }
+        if (cold_trace)
+            batch_pread_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_prep1).count() - batch_upload_ms;
     } else if (!cold_misses.empty()) {
         hipStream_t h2d_s = cold_h2d_stream ? cold_h2d_stream : stream;
         try {
@@ -2972,6 +3008,67 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
     }
     return 1;
 }
+
+// One outstanding layer, scoped to this forward. Reserved slots have no
+// owner until the copy completes. Other MoE stages can still use the pool.
+class Qwen4ExpertPrefetch {
+    Qwen4Model& m;
+    int pending = -1;
+    std::vector<int32_t> ids;
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+
+public:
+    explicit Qwen4ExpertPrefetch(Qwen4Model& model) : m(model) {}
+
+    void start(int layer) {
+        const int base = m.layers[layer].cold_layer_base;
+        ids.clear();
+        for (int e = 0; e < m.cfg.num_experts; ++e) {
+            // Direct RAM records are immutable once loaded. Never read
+            // files speculatively or charge an existing hit to the router.
+            if (m.cold_ram.slot_owner(base + e) == base + e && !m.cold_lru.contains(layer, e))
+                ids.push_back(e);
+        }
+        if (ids.empty()) return;
+        m.cold_lru.reserve_batch(layer, ids.data(), static_cast<int>(ids.size()), slots, misses);
+        pending = layer;
+
+        // A victim may still be an input to the last submitted MoE.
+        Q4_HIP_CHECK(hipEventRecord(m.expert_slots_free, m.stream));
+        Q4_HIP_CHECK(hipStreamWaitEvent(m.cold_h2d_stream, m.expert_slots_free, 0));
+        const auto pool = q4_expert_pool(m);
+        const auto& layout = m.cold_stage_layout;
+        for (size_t i = 0; i < misses.size(); i += Qwen4ExpertBatch::capacity) {
+            Qwen4ExpertBatch batch{};
+            const int n = std::min<size_t>(Qwen4ExpertBatch::capacity, misses.size() - i);
+            for (int j = 0; j < n; ++j) {
+                const auto [e, slot] = misses[i + j];
+                batch.entries[j] = {m.d_cold_ram + (base + e) * layout.aligned_bytes, slot};
+            }
+            launch_qwen4_expert_prefetch_gfx1100(batch, n, pool, layout.gate_w_bytes,
+                                                 layout.gate_sc_bytes, m.cold_h2d_stream);
+            Q4_HIP_CHECK(hipGetLastError());
+        }
+        Q4_HIP_CHECK(hipEventRecord(m.expert_prefetch_ready, m.cold_h2d_stream));
+    }
+
+    void finish() {
+        if (pending < 0) return;
+        Q4_HIP_CHECK(hipEventSynchronize(m.expert_prefetch_ready));
+        for (const auto& [e, slot] : misses)
+            m.cold_lru.install_miss(pending, e, slot, [] {}, true);
+        m.cold_lru.unpin_slots(slots);
+        pending = -1;
+    }
+
+    ~Qwen4ExpertPrefetch() {
+        if (pending < 0) return;
+        // A failed launch or forward must drain writes before releasing pins.
+        (void)hipStreamSynchronize(m.cold_h2d_stream);
+        m.cold_lru.unpin_slots(slots);
+    }
+};
 
 int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, int slot_id, bool save_verify_snaps) {
     if (count < 1 || count > prefill_mega_chunk_size() || first_pos < 0 || first_pos > max_seq_len - count ||
@@ -3587,6 +3684,11 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         }
     };
 
+    Qwen4ExpertPrefetch next_experts(*this);
+    // Start after the first chunk at the earliest. Leave two to four full
+    // chunks of work to overlap with the next layer's PCIe reads.
+    const bool ahead = grouped && expert_prefetch && expert_gather && count >= 3 * max_batch_tokens;
+    const int copy_at = ahead ? std::max(0, count / max_batch_tokens - 5) * max_batch_tokens : -1;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (!grouped) {
             run_layer(l);
@@ -3604,6 +3706,8 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             cur_hc_inj = d_hc_inj;
             alt_hc_inj = d_hc_inj_alt;
             run_layer(l);
+            if (off == copy_at && l + 1 < cfg.num_hidden_layers && layers[l + 1].moe_cold)
+                next_experts.start(l + 1);
             // A tail of 1..4 tokens can swap buffers in the fused HC path.
             if (cur_hyper != state) {
                 Q4_HIP_CHECK(hipMemcpyAsync(state, cur_hyper, (size_t)T * hc_D * sizeof(__hip_bfloat16),
@@ -3611,6 +3715,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 cur_hyper = state;
             }
         }
+        next_experts.finish();
     }
     // Only the final chunk needs logits. All chunks have already committed
     // their attention, convolution and recurrent state.
