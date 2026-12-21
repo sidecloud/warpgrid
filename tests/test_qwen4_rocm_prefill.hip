@@ -30,16 +30,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     constexpr int chunk = 2048;
-    constexpr int end = 8 * chunk + 3;
+    constexpr int end = 12 * chunk + 3;
     setenv("WARPGRID_Q4_COLD_POOL", "512", 1);
     setenv("WARPGRID_Q4_KV_STREAM", "1", 1);
     setenv("WARPGRID_Q4_KV_PREFETCH", "1", 1);
     setenv("WARPGRID_Q4_KV_GATHER", "1", 1);
-    setenv("WARPGRID_Q4_PREFILL_CHUNKS", "3", 1);
+    setenv("WARPGRID_Q4_PREFILL_CHUNKS", "9", 1);
+    setenv("WARPGRID_Q4_MOE_PREFILL_CHUNKS", "4", 1);
     ink::Qwen4Model model;
     model.load(argv[1], end + 1, chunk, 1);
     const bool prefix = ink::Qwen4RocmCacheOptions().prefix_gb > 0;
-    if (model.prefill_mega_chunk_size() < 3 * chunk || !model.kv_copy_stream ||
+    if (model.moe_prefill_chunks != 4 || model.prefill_mega_chunk_size() < 8 * chunk + 3 || !model.kv_copy_stream ||
         (prefix ? model.num_snapshots < 2 : model.num_snapshots != 0) ||
         model.hicache_host_backed != prefix ||
         !model.kv_pool_k.empty() != prefix || !model.kv_pool_v.empty() != prefix) {
@@ -49,13 +50,13 @@ int main(int argc, char** argv) {
     std::vector<int32_t> tokens(end + 1);
     for (int i = 0; i <= end; ++i) tokens[i] = 1000 + (i % 5000);
 
-    // Check the first window, cross the 4096-group radix dispatch point
+    // Start with 1 + 3 full chunks, then two groups of four. Finish
     // with a three-token tail, then consume all saved state in one more step.
     auto run = [&](int step) {
         model.reset_cache();
         std::vector<float> result, logits;
         int pos = 0;
-        for (int stop : {3 * chunk, end, end + 1}) {
+        for (int stop : {4 * chunk, end, end + 1}) {
             while (pos < stop) {
                 const int n = std::min(step, stop - pos);
                 model.forward_logits(tokens.data() + pos, n, pos, logits);
@@ -83,7 +84,9 @@ int main(int argc, char** argv) {
     };
     unsetenv("WARPGRID_Q4_MOE_BM64");
     configure("0");
+    model.moe_prefill_chunks = 1;
     const auto ref = run(chunk);
+    model.moe_prefill_chunks = 4;
     if (model.cold_lru.prefetches() || model.cold_lru.prefetch_hits()) {
         std::fprintf(stderr, "FAIL expert prefetch during single-chunk DMA reference\n");
         return 1;

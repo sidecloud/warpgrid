@@ -320,6 +320,11 @@ void launch_dequantize_nvfp4_to_bf16(
     const uint8_t* W_fp4, const uint8_t* W_sc, float global_scale,
     __hip_bfloat16* dst_bf16, int N, int K, hipStream_t stream);
 
+bool try_qwen4_shared_prefill_gfx1100(
+    const __hip_bfloat16* input, const __hip_bfloat16* gate, const __hip_bfloat16* up,
+    const __hip_bfloat16* down, __hip_bfloat16* act, __hip_bfloat16* output,
+    int T, int D, int inter, hipStream_t stream);
+
 // The source records have the same layout as the disk staging buffer:
 // (weights, block scales) x (gate, up, down), then three FP32 scales.
 // Pass descriptors by value so the host can reuse them immediately.

@@ -130,4 +130,87 @@ __global__ __launch_bounds__(256) void prefill(
     }
 #endif
 }
+
+// BF16 shared expert, one full 2048-token chunk per pair of launches.
+// A gate/up wave computes 32 gates alongside their 32 matching up rows,
+// keeping the intermediate BF16 rounding of the three-projection path.
+template<bool GateUp>
+__global__ __launch_bounds__(GateUp ? 256 : 128) void shared(
+    const uint4* __restrict__ x, const uint4* __restrict__ weight,
+    const uint4* __restrict__ up, __hip_bfloat16* __restrict__ out) {
+#if defined(__gfx1100__) || defined(__gfx11_generic__)
+    constexpr int BM = GateUp ? 128 : 64, BN = GateUp ? 256 : 128;
+    constexpr int WM = GateUp ? 64 : 32, WN = 64;
+    constexpr int K = GateUp ? 2048 : 512, N = GateUp ? 1024 : 2048;
+    constexpr int threads = 32 * (BM / WM) * (BN / WN);
+    constexpr int rows = WM / 16, cols = WN / 16, planes = GateUp ? 2 : 1;
+    const int tid = threadIdx.x, lane = tid % 16, parity = (tid / 16) % 2;
+    const int wm = tid / 32 / (BN / WN) * WM, wn = tid / 32 % (BN / WN) * WN;
+    // Consecutive blocks reuse the same weight tile across eight strips.
+    const int m = BM * (int(blockIdx.x) / (8 * (N / BN)) * 8 + int(blockIdx.x) % 8);
+    const int n = BN * (int(blockIdx.x) / 8 % (N / BN));
+    __shared__ uint4 tile[BM + BN][9];
+    using Acc = float __attribute__((ext_vector_type(8)));
+    Acc sums[rows][cols]{};
+    uint4 xs[BM * 8 / threads], ws[BN * 8 / threads];
+    auto read = [&](int step) {
+#pragma unroll
+        for (int i = 0; i < BM * 8 / threads; ++i)
+            xs[i] = x[(m + (tid + i * threads) / 8) * (K / 8) + step + tid % 8];
+#pragma unroll
+        for (int i = 0; i < BN * 8 / threads; ++i) {
+            const int row = n + (tid + i * threads) / 8;
+            const int pos = row / WN * (WN / planes) + row % (WN / planes);
+            const auto* w = GateUp && row % WN >= WN / 2 ? up : weight;
+            ws[i] = w[pos * (K / 8) + step + tid % 8];
+        }
+    };
+    read(0);
+#pragma unroll 1
+    for (int k = 0; k < K / 8; k += 8) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < BM * 8 / threads; ++i)
+            tile[(tid + i * threads) / 8][tid % 8] = xs[i];
+#pragma unroll
+        for (int i = 0; i < BN * 8 / threads; ++i)
+            tile[BM + (tid + i * threads) / 8][tid % 8] = ws[i];
+        __syncthreads();
+        if (k + 8 < K / 8) read(k + 8);
+#pragma unroll
+        for (int p = 0; p < 8; p += 2) {
+            q4_s16x16_t a[rows], b[cols];
+#pragma unroll
+            for (int i = 0; i < rows; ++i)
+                a[i] = read_fragment(&tile[wm + 16 * i + lane][p]);
+#pragma unroll
+            for (int i = 0; i < cols; ++i)
+                b[i] = read_fragment(&tile[BM + wn + 16 * i + lane][p]);
+#pragma unroll
+            for (int i = 0; i < rows; ++i)
+#pragma unroll
+                for (int j = 0; j < cols; ++j)
+                    sums[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b[j], sums[i][j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+#pragma unroll
+        for (int j = 0; j < cols / planes; ++j) {
+            const int c = (n + wn) / planes + 16 * j + lane;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int r = m + wm + 16 * i + t * 2 + parity;
+                const auto value = __float2bfloat16(sums[i][j][t]);
+                if constexpr (GateUp) {
+                    const auto u = __float2bfloat16(sums[i][j + cols / 2][t]);
+                    out[r * 512 + c] = __float2bfloat16(q4_silu(float(value)) * float(u));
+                } else {
+                    out[r * 2048 + c] = value;
+                }
+            }
+        }
+    }
+#endif
+}
 } // namespace gfx1100_moe

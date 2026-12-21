@@ -532,6 +532,7 @@ public:
     // All projections, activations and routing scratch stay chunk-sized.
     __hip_bfloat16* d_prefill_hyper = nullptr;
     int prefill_window = 0;
+    int moe_prefill_chunks = 1;  // full chunks per cold NVFP4 dispatch (1, 2 or 4)
     __hip_bfloat16* d_hyper_alt = nullptr;
     __hip_bfloat16* d_hyper_norm = nullptr;
     __hip_bfloat16* d_hc_down = nullptr;

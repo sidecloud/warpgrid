@@ -6822,6 +6822,20 @@ __global__ void qwen4_moe_nvfp4_down_gfx950_kernel(
 #include "moe_wmma_gfx11.hiph"
 #include "moe_prefill_gfx1100.hiph"
 
+bool try_qwen4_shared_prefill_gfx1100(
+    const __hip_bfloat16* input, const __hip_bfloat16* gate, const __hip_bfloat16* up,
+    const __hip_bfloat16* down, __hip_bfloat16* act, __hip_bfloat16* output,
+    int T, int D, int inter, hipStream_t stream) {
+    if (T != 2048 || D != 2048 || inter != 512 || !gate || !up || !down ||
+        !q4_host_is_gfx1100() || !q4_gfx1100_enabled("WARPGRID_Q4_WMMA_FAST")) return false;
+    auto vec = [](const __hip_bfloat16* x) { return reinterpret_cast<const uint4*>(x); };
+    hipLaunchKernelGGL((gfx1100_moe::shared<true>), dim3(16 * 4), dim3(256), 0, stream,
+                       vec(input), vec(gate), vec(up), act);
+    hipLaunchKernelGGL((gfx1100_moe::shared<false>), dim3(32 * 16), dim3(128), 0, stream,
+                       vec(act), vec(down), nullptr, output);
+    return true;
+}
+
 void launch_qwen4_expert_prefetch_gfx1100(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
                                          size_t weight_bytes, size_t scale_bytes, hipStream_t stream) {
     constexpr size_t step = 256 * sizeof(uint4);
