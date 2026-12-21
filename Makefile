@@ -120,7 +120,7 @@ ROCM_OBJS := src/main_rocm.o src/dflash2/rocm/kernels.o src/dflash2/rocm/engine.
 
 all: $(TARGET)
 
-src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS)
+src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS) src/models/qwen4/rocm/mtp_bench.hpp
 	$(HIPCC) $(HIPFLAGS) -c src/main.cpp -o src/main_rocm.o
 
 src/models/inkling/rocm/model.o: src/models/inkling/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
@@ -132,9 +132,9 @@ src/models/inkling/rocm/kernels.o: src/models/inkling/rocm/kernels.hip src/model
 src/models/inkling/rocm/dspark.o: src/models/inkling/rocm/dspark.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/dspark.hip -o src/models/inkling/rocm/dspark.o
 
-src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/attn_decode_gfx1100.hiph
+src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/attn_decode_gfx1100.hiph src/models/qwen4/rocm/verify_gfx1100.hiph
 
-src/models/qwen4/rocm/model.o: src/models/qwen4/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
+src/models/qwen4/rocm/model.o: src/models/qwen4/rocm/model.hip src/models/qwen4/rocm/mtp_gfx1100.hiph $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/model.hip -o src/models/qwen4/rocm/model.o
 
 src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/moe_wmma_gfx11.hiph src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/kv_fp8_kernels.hiph
@@ -185,15 +185,16 @@ tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/dflash2/rocm/kernels.o 
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/dflash2/rocm/kernels.o src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
 
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
-tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
+tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode tests/test_qwen4_rocm_mtp: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
+tests/test_qwen4_rocm_mtp: src/models/qwen4/rocm/mtp_bench.hpp
 
 test: tests/test_host tests/test_rocm_kernels
 	./tests/test_host
 	./tests/test_rocm_kernels
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode tests/test_qwen4_rocm_mtp
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc

@@ -4126,14 +4126,29 @@ __global__ void qwen4_sparse_attn_gqa8_gfx950_kernel(
 // from mapped RAM, keeping the absolute offsets expected by sparse attention.
 // The last group can include the token just written by QK prep. Never read
 // that token from the mirror or overwrite it in the device stage.
+template<bool Verify>
 __global__ void qwen4_gather_kv_gfx1100_kernel(
     const int32_t* __restrict__ selected, int group_budget, int pos,
     const uint4* __restrict__ host_k, const uint4* __restrict__ host_v,
     uint4* __restrict__ stage_k, uint4* __restrict__ stage_v) {
     constexpr int vectors_per_row = 2 * 256 / 8;
     const int i = blockIdx.x;
-    const int group = i < group_budget ? selected[i] : pos / 4;
+    const int t = Verify ? blockIdx.y : 0;
+    const int group = i < group_budget ? selected[t * group_budget + i] : pos / 4;
     if (group < 0) return;
+    if constexpr (Verify) {
+        // The first query owns the incomplete group at the prefix boundary.
+        // QK prep has already written every token at or after pos.
+        if (t && (i == group_budget || group >= pos / 4)) return;
+        if (t) {
+            // One block checks both halves of each earlier 512-entry list.
+            // Only the earliest query requesting a group writes its KV.
+            const int j = threadIdx.x;
+            bool seen = selected[j] == group || selected[j + 256] == group;
+            if (t == 2) seen |= selected[j + 512] == group || selected[j + 768] == group;
+            if (__syncthreads_or(seen)) return;
+        }
+    }
     const int row = group * 4 + threadIdx.x / vectors_per_row;
     if (row >= pos) return;
     const size_t j = (size_t)row * vectors_per_row + threadIdx.x % vectors_per_row;
@@ -4154,6 +4169,9 @@ void launch_qwen4_sparse_attn(
     if (T <= 0) return;
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
+    const bool verify = history && (T == 2 || T == 3) && start_pos >= budget && budget == 2048 &&
+                        Hq == 16 && Hkv == 2 && head_dim == 256 && idx_heads == 4 && idx_dim == 128 &&
+                        compress_ratio == 4 && q4_host_is_gfx1100();
     const int32_t* sel_ptr = nullptr;
     if (max_pos + 1 > budget) {
         int max_groups = (max_pos + 1) / compress_ratio;
@@ -4172,9 +4190,8 @@ void launch_qwen4_sparse_attn(
             hipLaunchKernelGGL(qwen4_qsa_score_groups_kernel, dim3((max_groups + threads - 1) / threads, T), dim3(threads), 0, stream,
                                idx_q, comp_k_cache, d_group_scores, T, start_pos, max_groups, idx_heads, idx_dim, compress_ratio);
         }
-        // One query still uses the scalar score kernel. Its nonnegative
-        // scores can use the same exact radix cutoff as tiled prefill.
-        const bool decode = T == 1 && idx_heads == 4 && idx_dim == 128 && compress_ratio == 4;
+        // Each decode or verification row has its own causal group count.
+        const bool decode = (T == 1 || verify) && idx_heads == 4 && idx_dim == 128 && compress_ratio == 4;
         if (max_groups >= 4096 && (tiled || (decode && q4_decode_radix_enabled()))) {
             hipLaunchKernelGGL(qwen4_qsa_topk_groups_kernel<true>, dim3(T), dim3(256), 0, stream,
                                d_group_scores, d_selected_groups, T, start_pos, max_groups, compress_ratio, group_budget);
@@ -4185,29 +4202,37 @@ void launch_qwen4_sparse_attn(
         sel_ptr = d_selected_groups;
     }
     if (history) {
-        if (T != 1 || !sel_ptr || !history->k || !history->v ||
+        if ((T != 1 && !verify) || !sel_ptr || !history->k || !history->v ||
             Hkv != 2 || head_dim != 256 || compress_ratio != 4)
-            throw std::invalid_argument("Qwen4 mapped KV requires sparse single-token decode with 2x256 KV and four-token groups");
+            throw std::invalid_argument("Qwen4 mapped KV requires sparse decode or gfx1100 MTP verification");
         // A tail of one contains only the current token. A full group is
         // already handled by the selector, including when pos % 4 == 3.
         const int tail = (start_pos + 1) % 4;
-        hipLaunchKernelGGL(qwen4_gather_kv_gfx1100_kernel,
-                           dim3(group_budget + (tail > 1)), dim3(256), 0, stream,
-                           sel_ptr, group_budget, start_pos,
-                           reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
-                           reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
+        auto gather = [&]<bool Verify>() {
+            hipLaunchKernelGGL((qwen4_gather_kv_gfx1100_kernel<Verify>),
+                               dim3(group_budget + (tail > 1), T), dim3(256), 0, stream,
+                               sel_ptr, group_budget, start_pos,
+                               reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
+                               reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
+        };
+        if (verify) gather.template operator()<true>();
+        else gather.template operator()<false>();
     }
     if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8 && q4_host_is_gfx950() && T >= 16) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out,
                            start_pos, Hq, Hkv, compress_ratio, group_budget);
-    } else if (T == 1 && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
+    } else if ((T == 1 || verify) && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
                head_dim == gfx1100_attn::dim && compress_ratio == 4 && budget == gfx1100_attn::budget &&
                decode_scratch.size() >= gfx1100_attn::scratch_floats &&
                reinterpret_cast<uintptr_t>(decode_scratch.data()) % alignof(uint4) == 0 &&
                q4_host_is_gfx1100() && q4_gfx1100_enabled("WARPGRID_Q4_ATTN_DECODE")) {
-        gfx1100_attn::launch(q, gate, k_cache, v_cache, sel_ptr, out,
-                             start_pos + 1, decode_scratch.data(), stream);
+        for (int t = 0; t < T; ++t) {
+            const int offset = t * Hq * head_dim;
+            gfx1100_attn::launch(q + offset, gate + offset, k_cache, v_cache,
+                sel_ptr ? sel_ptr + t * group_budget : nullptr, out + offset,
+                start_pos + t + 1, decode_scratch.data(), stream);
+        }
     } else if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_kernel, dim3(T, Hkv), dim3(256), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out,
@@ -5651,7 +5676,7 @@ constexpr int top_k = 8;
 constexpr int hc_count = 4;
 } // namespace gfx1100_moe
 
-template<bool Packed>
+template<bool Packed, bool Multi>
 __global__ void qwen4_moe_shared_gate_up_kernel(
     const __hip_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -5667,7 +5692,7 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
     const uint8_t* __restrict__ sh_w_gate_fp4, const uint8_t* __restrict__ sh_w_gate_sc, float sh_w_gate_gs,
     const uint8_t* __restrict__ sh_w_up_fp4, const uint8_t* __restrict__ sh_w_up_sc, float sh_w_up_gs) {
     if constexpr (Packed) {
-        T = 1;
+        if constexpr (!Multi) T = 1;
         D = gfx1100_moe::hidden;
         inter = sh_inter = gfx1100_moe::intermediate;
         K = gfx1100_moe::top_k;
@@ -5844,7 +5869,7 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
     }
 }
 
-template<bool Packed>
+template<bool Packed, bool Multi>
 __global__ void qwen4_moe_shared_down_hc_inject_kernel(
     const __hip_bfloat16* __restrict__ act_buf,
     const int32_t* __restrict__ topk_ids,
@@ -5865,7 +5890,7 @@ __global__ void qwen4_moe_shared_down_hc_inject_kernel(
         K = gfx1100_moe::top_k;
         e_start = 0;
     }
-    int t = Packed ? 0 : blockIdx.x;
+    int t = Packed && !Multi ? 0 : blockIdx.x;
     int wid = threadIdx.x / warpSize;
     int lane = threadIdx.x & (warpSize - 1);
     int nwarps = blockDim.x / warpSize;
@@ -5963,32 +5988,36 @@ void launch_qwen4_moe_shared_nvfp4(
     int e_start, int e_count,
     const uint8_t* sh_w_gate_fp4, const uint8_t* sh_w_gate_sc, float sh_w_gate_gs,
     const uint8_t* sh_w_up_fp4, const uint8_t* sh_w_up_sc, float sh_w_up_gs,
-    const uint8_t* sh_w_down_fp4, const uint8_t* sh_w_down_sc, float sh_w_down_gs) {
+    const uint8_t* sh_w_down_fp4, const uint8_t* sh_w_down_sc, float sh_w_down_gs,
+    bool verify_rows) {
     if (T <= 0) return;
     int ws = q4_host_warp_size();
     int nwarps = 256 / ws;
-    const auto launch = [&]<bool Packed>() {
+    const auto launch = [&]<bool Packed, bool Multi = false>() {
         int rows_per_blk = nwarps * (Packed ? 1 : 2);
         int max_inter = (inter > sh_inter) ? inter : sh_inter;
-        hipLaunchKernelGGL((qwen4_moe_shared_gate_up_kernel<Packed>),
+        hipLaunchKernelGGL((qwen4_moe_shared_gate_up_kernel<Packed, Multi>),
                            dim3(T * (K + 1), (max_inter + rows_per_blk - 1) / rows_per_blk), dim3(256), 0, stream,
                            x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
                            sh_w_gate, sh_w_up, sh_w_glogit, act_buf, sh_act_buf, sh_glogit_buf,
                            T, D, inter, sh_inter, K, e_start, e_count,
                            sh_w_gate_fp4, sh_w_gate_sc, sh_w_gate_gs,
                            sh_w_up_fp4, sh_w_up_sc, sh_w_up_gs);
-        hipLaunchKernelGGL((qwen4_moe_shared_down_hc_inject_kernel<Packed>),
+        hipLaunchKernelGGL((qwen4_moe_shared_down_hc_inject_kernel<Packed, Multi>),
                            dim3(T, (D + nwarps - 1) / nwarps), dim3(256), 0, stream,
                            act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
                            sh_act_buf, sh_w_down, sh_glogit_buf, out_or_null,
                            hyper_inout, hc_inj_logits, hc_count, D, inter, sh_inter, K, e_start, e_count,
                            sh_w_down_fp4, sh_w_down_sc, sh_w_down_gs);
     };
-    if (T == 1 && D == gfx1100_moe::hidden && inter == gfx1100_moe::intermediate &&
+    if ((T == 1 || (verify_rows && T <= 3)) && D == gfx1100_moe::hidden && inter == gfx1100_moe::intermediate &&
         sh_inter == inter && K == gfx1100_moe::top_k && hc_count == gfx1100_moe::hc_count &&
         !sh_w_gate_fp4 && !sh_w_up_fp4 && !sh_w_down_fp4 && e_start == 0 && q4_host_is_gfx1100()) {
         const char* setting = std::getenv("WARPGRID_Q4_MOE_DECODE_PACKED");
-        if (!setting || std::atoi(setting) != 0) return launch.template operator()<true>();
+        if (!setting || std::atoi(setting) != 0) {
+            if (T == 1) return launch.template operator()<true>();
+            return launch.template operator()<true, true>();
+        }
     }
     launch.template operator()<false>();
 }
@@ -9078,11 +9107,18 @@ void launch_qwen4_embed(
                        embed_w, d_tokens, out, T, D);
 }
 
+template<bool Verify>
 __global__ void qwen4_bf16_gemv_kernel(
     const __hip_bfloat16* __restrict__ x,
     const __hip_bfloat16* __restrict__ w,
     __hip_bfloat16* __restrict__ out,
     int N, int K) {
+    if constexpr (Verify) {
+        N = 256;
+        K = 2048;
+        x += blockIdx.y * K;
+        out += blockIdx.y * N;
+    }
     int row = blockIdx.x;
     if (row >= N) return;
     int K8 = K >> 3;
@@ -9117,7 +9153,7 @@ void launch_qwen4_bf16_gemv(
     if (N <= 0 || K <= 0) return;
     int ws = q4_host_warp_size();
     int threads = (K >= 2048) ? 256 : ((N >= 64) ? ws : 128);
-    hipLaunchKernelGGL(qwen4_bf16_gemv_kernel, dim3(N), dim3(threads), 0, stream, x, w, out, N, K);
+    hipLaunchKernelGGL((qwen4_bf16_gemv_kernel<false>), dim3(N), dim3(threads), 0, stream, x, w, out, N, K);
 }
 
 // ---------------------------------------------------------------------------
@@ -10516,6 +10552,8 @@ void launch_qwen4_shared_down_add(
         hipLaunchKernelGGL((qwen4_shared_down_add_kernel<8>), grid, block, 0, stream, act, w_down, glogit, moe_inout, M, D, sh_inter);
     }
 }
+
+#include "verify_gfx1100.hiph"
 
 template <int BM>
 __global__ void qwen4_bf16_gemv_4way_kernel(
