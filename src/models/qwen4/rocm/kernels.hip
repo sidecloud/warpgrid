@@ -10587,6 +10587,8 @@ void launch_qwen4_shared_down_add(
     }
 }
 
+#include "dense_gfx1100.hiph"
+
 template <int BM>
 __global__ void qwen4_bf16_gemv_4way_kernel(
     const __hip_bfloat16* __restrict__ x,

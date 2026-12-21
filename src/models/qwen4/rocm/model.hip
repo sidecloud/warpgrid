@@ -763,6 +763,10 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
             return;
         }
     }
+    if (M >= 256 && try_qwen4_dense_gfx1100(M, N, K, A, B, C, stream)) {
+        Q4_HIP_CHECK(hipGetLastError());
+        return;
+    }
     Q4_HIPBLAS_CHECK(hipblasGemmEx(
         hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
         N, M, K,
@@ -1987,7 +1991,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             sha.update(tag, sizeof(tag) - 1);
             if (gfx1100) {
                 // WMMA prefill changes both recurrent state and cached KV rows.
-                const char prefill_tag[] = "GFX1100-WMMA-PREFILL-V1";
+                const char prefill_tag[] = "GFX1100-WMMA-PREFILL-V2";
                 sha.update(prefill_tag, sizeof(prefill_tag) - 1);
             }
             auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };

@@ -151,6 +151,10 @@ void launch_qwen4_causal_conv1d_silu(
     __hip_bfloat16* out, int T, int C, int K, hipStream_t stream,
     __hip_bfloat16* snap_states = nullptr);
 
+// Dense prefill projections for full 2,048-token chunks. False leaves the output untouched.
+bool try_qwen4_dense_gfx1100(int M, int N, int K, const __hip_bfloat16* x, const __hip_bfloat16* w,
+                            __hip_bfloat16* out, hipStream_t stream);
+
 // Packed BF16 [T, 8192 + 4096 + 32 + 32], four-tap convolution, no verification snapshots.
 bool try_qwen4_projected_conv_gfx1100(
     const __hip_bfloat16* packed, const __hip_bfloat16* weights, __hip_bfloat16* state,
