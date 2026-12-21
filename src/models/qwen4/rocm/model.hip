@@ -2033,6 +2033,32 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     prefill_window, max_batch_tokens, extra * row_bytes / 1048576.0);
         }
     }
+    // On rotational storage, read the table sequentially before the first
+    // random gather. Reuse the host staging buffer and the OS page cache.
+    const char* warm_ngrams = std::getenv("WARPGRID_Q4_NGRAM_WARMUP");
+    if (ple_nvme_enabled && warm_ngrams && std::atoi(warm_ngrams) != 0) {
+        const auto& table = ngram_bf16 ? *ngram_bf16 : st;
+        const auto start = std::chrono::steady_clock::now();
+        size_t bytes = 0;
+        fprintf(stderr, "[warpgrid-qwen4-rocm] Warming PLE n-gram page cache...\n");
+        for (auto& layer : layers) {
+            auto& ple = layer.ple;
+            auto names = ple.shard_names;
+            std::sort(names.begin(), names.end(), [&](const auto& a, const auto& b) {
+                const auto& x = table.info(a);
+                const auto& y = table.info(b);
+                return x.shard_idx == y.shard_idx ? x.offset < y.offset : x.shard_idx < y.shard_idx;
+            });
+            for (const auto& name : names) {
+                const size_t size = table.info(name).nbytes;
+                for (size_t off = 0; off < size; off += ple.staged_bytes)
+                    table.read_slice(name, off, ple.h_staged_pin, std::min(ple.staged_bytes, size - off));
+                bytes += size;
+            }
+        }
+        fprintf(stderr, "[warpgrid-qwen4-rocm] PLE page cache warmup read %.2f GiB in %.2f s\n",
+                bytes / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    }
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     load_time_s = load_s;
     gpu_name = prop.name;
